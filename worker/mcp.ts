@@ -208,7 +208,6 @@ export function callTool(name: string, args: Json): { text: string; isError: boo
       }
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') sp.set(k, String(v));
     }
-    if (!sp.has('chain')) sp.set('chain', 'base');
     const r = prepareFromParams(sp);
     return out(r.ok ? r.body : { ok: false, code: r.code, error: r.message });
   }

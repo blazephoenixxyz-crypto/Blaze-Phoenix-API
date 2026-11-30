@@ -404,6 +404,28 @@ try {
     check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
       !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
   }
+  // ── Input validation: a chain that is sent must resolve; Base is the tape default only when none is sent. ──
+  {
+    const { handleTape } = await load('worker/quoteApi.ts');
+    const { callTool: mcpTool } = await load('worker/mcp.ts');
+    const realFetch = globalThis.fetch;
+    const fetched = [];
+    globalThis.fetch = async (input) => { fetched.push(String(input?.url ?? input)); return new Response('{}', { status: 503 }); };
+    try {
+      const tape = async (q) => { const r = await handleTape(new URL(`https://blazephoenix.xyz/api/tape${q}`)); return { status: r.status, body: await r.json() }; };
+      const bad = [await tape('?chain=foo'), await tape('?chainId=99999'), await tape('?chain=')];
+      // mutant: restore `?? 8453` on an unresolved chain in handleTape -> chain=foo reads Base
+      check('input: /api/tape with a chain that does not resolve -> 400 bad_chain, nothing fetched',
+        bad.every((t) => t.status === 400 && t.body.code === 'bad_chain') && fetched.length === 0);
+      const none = await tape('');
+      check('input: /api/tape without a chain still reads Base (not bad_chain)', none.body.code !== 'bad_chain' && fetched.length > 0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    // mutant: restore the chain = base default in the MCP prepare_quote -> a call without chain quotes Base
+    const noChain = mcpTool('prepare_quote', { in: 'WETH', out: 'USDC', amountIn: '1000000' });
+    check('input: MCP prepare_quote without chain (required in its schema) -> bad_chain', noChain.isError && noChain.body.code === 'bad_chain');
+  }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
   // case CREATE produces from one deployer and nonce, so only the chainId and the code tell them apart.

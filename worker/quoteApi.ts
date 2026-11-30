@@ -1009,7 +1009,10 @@ async function chainStats(chainId: SupportedChainId) {
 const TAPE_KEEP = 15;
 const TAPE_MAX_CHUNKS = 12;
 export async function handleTape(url: URL): Promise<Response> {
-  const chainId = resolveChainParam(url.searchParams.get('chain') ?? url.searchParams.get('chainId')) ?? 8453;
+  // Base only when no chain is sent; a chain that is sent and does not resolve is refused, never read as Base.
+  const chainRaw = url.searchParams.get('chain') ?? url.searchParams.get('chainId');
+  const chainId = chainRaw === null ? 8453 : resolveChainParam(chainRaw);
+  if (!chainId) return json(400, { ok: false, code: 'bad_chain', error: `unknown chain — use one of: ${CHAIN_ORDER.join(', ')} (or base/eth/optimism/arbitrum/robinhood)` });
   if (!isDexLive(chainId)) return json(400, { ok: false, code: 'chain_not_live', error: 'chain not live' });
   // v2: the body gained chunksScanned/chunksOk/measured. Bump so the 2-minute
   // edge cache cannot keep serving v1 bodies that lack them.
