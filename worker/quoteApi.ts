@@ -185,6 +185,7 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   if (rawRcpt) {
     if (!HEX_ADDR.test(rawRcpt.trim())) return err(400, 'bad_recipient', 'recipient must be a 0x address');
     try { recipient = getAddress(rawRcpt.trim()); } catch { return err(400, 'bad_recipient', 'recipient checksum invalid'); }
+    if (/^0x0{40}$/i.test(recipient)) return err(400, 'bad_recipient', 'recipient must not be the zero address');
   }
 
   let slippageBps: number | undefined;

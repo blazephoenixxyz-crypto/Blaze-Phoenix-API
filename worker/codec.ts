@@ -294,6 +294,7 @@ export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedReq
   if (typeof r.amountIn !== 'string' || !isUint256Str(r.amountIn) || BigInt(r.amountIn) === 0n) return bad('bad_amount', 'request.amountIn must be a positive integer string');
   if (r.userMinOut !== undefined && (typeof r.userMinOut !== 'string' || !isUint256Str(r.userMinOut))) return bad('bad_request', 'request.userMinOut must be an integer string');
   if (r.recipient !== undefined && (typeof r.recipient !== 'string' || !HEX_ADDR.test(r.recipient))) return bad('bad_recipient', 'request.recipient must be an address');
+  if (r.recipient !== undefined && /^0x0{40}$/i.test(r.recipient as string)) return bad('bad_recipient', 'request.recipient must not be the zero address');
   if (r.deadline !== undefined && (typeof r.deadline !== 'string' || !isUint256Str(r.deadline))) return bad('bad_deadline', 'request.deadline must be unix seconds');
   if (r.slippageBps !== undefined && (!Number.isInteger(r.slippageBps) || (r.slippageBps as number) < 0 || (r.slippageBps as number) > 5_000)) {
     return bad('bad_slippage', 'request.slippageBps must be an integer between 0 and 5000');

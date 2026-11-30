@@ -426,6 +426,19 @@ try {
     const noChain = mcpTool('prepare_quote', { in: 'WETH', out: 'USDC', amountIn: '1000000' });
     check('input: MCP prepare_quote without chain (required in its schema) -> bad_chain', noChain.isError && noChain.body.code === 'bad_chain');
   }
+  // ── Input validation: the zero address is not a recipient (prepare and decode). ──
+  {
+    const Z = `0x${'0'.repeat(40)}`;
+    const R = '0x00000000000000000000000000000000000000b0';
+    const prep = (rcpt) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', recipient: rcpt }));
+    // mutant: drop the zero-address test in parseQuoteParams -> calldata paying 0x0 is prepared
+    check('input: prepare with recipient 0x000…000 -> 400 bad_recipient', [Z, Z.toUpperCase().replace('0X', '0x')].every((z) => { const r = prep(z); return !r.ok && r.status === 400 && r.code === 'bad_recipient'; }));
+    check('input: prepare with a non-zero recipient -> prepared', prep(R).ok);
+    const dreq = (recipient) => ({ chainId: 8453, version: '1.0.0', fn: 'previewPlan', tokenIn: base.weth, tokenOut: base.usdc, amountIn: '1000000', recipient });
+    // mutant: drop the zero-address test in decodeQuote -> a request paying 0x0 gets calldata
+    check('input: decode request.recipient 0x000…000 -> 400 bad_recipient', (() => { const d = decodeQuote(dreq(Z), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_recipient'; })());
+    check('input: decode request.recipient non-zero passes the recipient check', decodeQuote(dreq(R), '0x').code !== 'bad_recipient');
+  }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
   // case CREATE produces from one deployer and nonce, so only the chainId and the code tell them apart.
