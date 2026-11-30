@@ -701,6 +701,9 @@ export function parseBatchBody(raw: unknown, max = MAX_BATCH):
     }
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      if ((k === 'amountIn' || k === 'userMinOut') && typeof v === 'number' && !(Number.isSafeInteger(v) && v >= 0)) {
+        return bad('bad_item', `parameter "${k}" as a number must be a safe integer; send larger amounts as a decimal string`);
+      }
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
         sp.set(k, String(v));
       } else {

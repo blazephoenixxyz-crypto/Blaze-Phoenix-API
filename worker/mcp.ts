@@ -203,6 +203,9 @@ export function callTool(name: string, args: Json): { text: string; isError: boo
       if (v === undefined || v === null || v === '') continue;
       if (k === 'exact') { if (v === true || v === 'true' || v === '1') sp.set('exact', '1'); continue; }
       if (k === 'usd') { if (v === true || v === 'true' || v === '1') sp.set('usd', '1'); continue; }
+      if ((k === 'amountIn' || k === 'userMinOut') && typeof v === 'number' && !(Number.isSafeInteger(v) && v >= 0)) {
+        return out({ ok: false, code: k === 'amountIn' ? 'bad_amount' : 'bad_min_out', error: `${k} as a number must be a safe integer; send larger amounts as a decimal string` });
+      }
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') sp.set(k, String(v));
     }
     if (!sp.has('chain')) sp.set('chain', 'base');

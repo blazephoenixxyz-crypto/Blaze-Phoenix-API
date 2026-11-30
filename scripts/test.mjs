@@ -379,6 +379,24 @@ try {
       [true, 1.5, '0x2105', ' 8453', [8453], { toString: null }].every((c) => cc(c) === 'bad_chain'));
     check('input: decode request.chainId 8453 and "8453" pass the chain check', cc(8453) !== 'bad_chain' && cc('8453') !== 'bad_chain' && cc(8453) !== 'threw');
   }
+  // ── Input validation: an amount sent as a JSON number must be a safe integer (no rounding, no 1.5). ──
+  {
+    const { callTool: mcpTool } = await load('worker/mcp.ts');
+    const base3 = { chain: 'base', in: 'WETH', out: 'USDC' };
+    const big = JSON.parse('{"a":1000000000000000001}').a; // rounds to 1000000000000000000 as a JS number
+    const item = (extra) => parseBatchBody({ requests: [{ ...base3, amountIn: '1000000', ...extra }] });
+    // mutant: drop the safe-integer check in parseBatchBody -> rounded or fractional amounts reach the quote
+    check('input: batch amountIn/userMinOut as an unsafe or fractional number -> bad_item',
+      [{ amountIn: big }, { amountIn: 1.5 }, { amountIn: -1 }, { userMinOut: big }, { userMinOut: 0.5 }].every((e) => { const r = item(e); return !r.ok && r.code === 'bad_item'; }));
+    check('input: batch amountIn as a safe integer number or a decimal string, numeric chain -> accepted',
+      item({ amountIn: 1000000 }).ok && item({ amountIn: '1000000000000000001' }).ok && item({ chain: 8453, userMinOut: 0 }).ok);
+    // mutant: drop the safe-integer check in the MCP prepare_quote -> a rounded amount is quoted
+    check('input: MCP prepare_quote amountIn/userMinOut as an unsafe number -> error',
+      mcpTool('prepare_quote', { ...base3, amountIn: big }).isError && mcpTool('prepare_quote', { ...base3, amountIn: '1000000', userMinOut: big }).isError);
+    const mOk = mcpTool('prepare_quote', { ...base3, amountIn: '1000000000000000001' });
+    check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
+      !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
+  }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
   // case CREATE produces from one deployer and nonce, so only the chainId and the code tell them apart.
