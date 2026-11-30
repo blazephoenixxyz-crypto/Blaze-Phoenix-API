@@ -409,6 +409,17 @@ try {
     check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
       !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
   }
+  // ── Input validation: MCP prepare_quote reads usd and exact as the REST flags do, and refuses the rest. ──
+  {
+    const { callTool: mcpT } = await load('worker/mcp.ts');
+    const q = (extra) => mcpT('prepare_quote', { chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', ...extra });
+    // mutant: accept only true | 'true' | '1' for usd again -> usd: 1 is dropped without a word
+    check('input: MCP prepare_quote usd: 1 -> request.usd = true', [1, true, 'true', '1'].every((v) => { const r = q({ usd: v }); return !r.isError && r.body.request.usd === true; }));
+    check('input: MCP prepare_quote usd: 0 | false -> no usd block', [0, false, 'false', '0'].every((v) => { const r = q({ usd: v }); return !r.isError && !('usd' in r.body.request); }));
+    // mutant: drop the refusal of a value outside the flag set -> usd: 'yes' / exact: 2 quote as if unset
+    check('input: MCP prepare_quote usd or exact outside 1/0/true/false -> bad_request',
+      [{ usd: 'yes' }, { usd: 2 }, { exact: 2 }, { exact: 'on' }].every((a) => { const r = q(a); return r.isError && r.body.code === 'bad_request'; }));
+  }
   // ── Upstream calls: a non-2xx answer's body is cancelled, not left open, before moving on. ──
   {
     const { rpcJson: rpcJ, handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
