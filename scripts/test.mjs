@@ -141,6 +141,11 @@ try {
   const bodies = [handleManifest(), handleDeployments(), handleDiscovery(), handleHealth(), handleOpenapi(),
     badgeRes, solvRes, mcpList, cliRes, bzPrep.message].map((r) => (typeof r === 'string' ? r : r.text()));
   const served = (await Promise.all(bodies)).join('\n').toLowerCase();
+  // Fee is emitted by the 1.x Router live on chain and by the 2.x Router source alike, so the manifest
+  // scopes it to no generation, as Swap. mutant: put back versions: '2.x' on events.Fee -> red.
+  const manifestEvents = (await handleManifest().json()).events;
+  check('manifest: events.Fee is not scoped to 2.x (the live 1.x Router emits it too)',
+    !!manifestEvents?.Fee?.topic0 && !('versions' in manifestEvents.Fee));
   const { SITE } = await load('src/config/site.ts');
   const published = new Set([
     '0x' + '0'.repeat(40), '0x' + 'e'.repeat(40), SITE.protocol.admin, ...SITE.protocol.feeSplit.map((f) => f.address),

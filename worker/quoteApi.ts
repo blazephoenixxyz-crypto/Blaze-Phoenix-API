@@ -1300,7 +1300,6 @@ export function handleManifest(): Response {
       Fee: {
         signature: 'Fee(address indexed token, uint256 amount, uint256 toT1, uint256 toT2)',
         topic0: toEventSelector('Fee(address,uint256,uint256,uint256)'),
-        versions: '2.x',
       },
       Surplus: {
         signature: 'Surplus(address indexed token, uint256 amount)',
