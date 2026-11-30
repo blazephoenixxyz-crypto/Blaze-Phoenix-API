@@ -282,6 +282,7 @@ const bad = (code: string, message: string): Fail => ({ ok: false, status: 400, 
 export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedRequest; contracts: ContractSet } | Fail {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('bad_request', 'request must be the object /api/quote/prepare returned');
   const r = raw as Record<string, unknown>;
+  if (!(Number.isSafeInteger(r.chainId) || (typeof r.chainId === 'string' && /^\d+$/.test(r.chainId)))) return bad('bad_chain', 'request.chainId is not a BlazePhoenix chain');
   const chainId = Number(r.chainId);
   if (!(chainId in CHAINS)) return bad('bad_chain', 'request.chainId is not a BlazePhoenix chain');
   if (typeof r.version !== 'string') return bad('bad_version', 'request.version missing');

@@ -371,6 +371,14 @@ try {
     const bq = bb.ok ? parseQuoteParams(bb.items[0]) : bb;
     check('input: batch item with exact: true -> exact mode', bq.ok && bq.params.exact === true);
   }
+  // ── Input validation: request.chainId in decode is an integer number or a decimal string. ──
+  {
+    const cc = (chainId) => { try { const r = decodeQuote({ chainId }, '0x'); return r.ok ? 'ok' : r.code; } catch { return 'threw'; } };
+    // mutant: chainId via Number() without the type/format check -> '0x2105', ' 8453', [8453], true read as a chain
+    check('input: decode request.chainId true, 1.5, "0x2105", " 8453", [8453], an object -> bad_chain',
+      [true, 1.5, '0x2105', ' 8453', [8453], { toString: null }].every((c) => cc(c) === 'bad_chain'));
+    check('input: decode request.chainId 8453 and "8453" pass the chain check', cc(8453) !== 'bad_chain' && cc('8453') !== 'bad_chain' && cc(8453) !== 'threw');
+  }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
   // case CREATE produces from one deployer and nonce, so only the chainId and the code tell them apart.
@@ -843,6 +851,10 @@ try {
     check('usd REST: an object chainId -> 400 bad_chain', objHttp.status === 400 && (await objHttp.json()).code === 'bad_chain');
     check('usd decode: chainId as the number prepare wrote and as a decimal string still decode',
       typeof r1.chainId === 'number' && decodeUsd(r1, agg(parityEntries)).ok && decodeUsd({ ...r1, chainId: '8453' }, agg(parityEntries)).ok);
+    // mutant: usd.request.chainId via Number() of any primitive -> true, '0x2105', ' 8453' read as a chain
+    const uc = (chainId) => decodeUsd({ ...r1, chainId }, agg(parityEntries));
+    check('input: usd decode chainId true, 1.5, "0x2105", " 8453" -> bad_chain',
+      [true, 1.5, '0x2105', ' 8453'].every((c) => uc(c).code === 'bad_chain'));
     // Spend bound (mutant M-l: drop the overspends test in measureLeg): a leg route that spends more than the leg amount
     // is not this leg's answer, so it is "not measured", never valued as the requested amount.
     const over = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], 2n * A, 9_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
