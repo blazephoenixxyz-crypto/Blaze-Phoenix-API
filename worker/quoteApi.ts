@@ -219,11 +219,14 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
     return err(400, 'bad_version', 'version must be latest, 1, 2 or a full semver like 2.0.0');
   }
 
+  const rawExact = searchParams.get('exact');
+  if (rawExact !== null && !['0', '1', 'true', 'false'].includes(rawExact)) return err(400, 'bad_request', 'exact must be 1 or 0');
+
   return {
     ok: true,
     params: {
       chainId, tokenIn, tokenOut, amountIn, nativeIn, nativeOut,
-      exact: searchParams.get('exact') === '1',
+      exact: rawExact === '1' || rawExact === 'true',
       recipient, slippageBps, deadlineSec,
       ...(userMinOut !== undefined ? { userMinOut } : {}),
       ...(version !== undefined ? { version: version.trim() } : {}),

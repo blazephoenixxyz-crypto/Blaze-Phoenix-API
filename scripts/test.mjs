@@ -82,7 +82,7 @@ try {
   const { QUOTER_ABI, ROUTER_ABI } = await load('src/abis/blaze.ts');
   const { decodeQuote } = await load('worker/codec.ts');
   const { resolveTokenParam, parseQuoteParams, prepareFromParams, handleQuoteFirstParty, BZPX_COMING_SOON,
-    handleManifest, handleDeployments, handleDiscovery, handleHealth, handleDecode } = await load('worker/quoteApi.ts');
+    handleManifest, handleDeployments, handleDiscovery, handleHealth, handleDecode, parseBatchBody } = await load('worker/quoteApi.ts');
   const { handleBadge, handleSolvencyReport, SOLVENCY_COMING_SOON } = await load('worker/solvency.ts');
   const { handleOpenapi } = await load('worker/openapi.ts');
   const { handleMcp } = await load('worker/mcp.ts');
@@ -355,6 +355,21 @@ try {
       refused(preview(two, { ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
   } finally {
     Object.assign(set2, saved);
+  }
+  // ── Input validation: `exact` takes 1/0/true/false like `usd`; anything else is a 400. ──
+  {
+    const qs = 'chain=base&in=WETH&out=USDC&amountIn=1000000000000000000';
+    const ex = (v) => parseQuoteParams(new URLSearchParams(`${qs}&exact=${v}`));
+    // mutant: accept only '1' as exact (drop 'true') -> exact=true parses as preview
+    check('input: exact=true -> exact mode', ex('true').ok && ex('true').params.exact === true);
+    check('input: exact=1 -> exact mode; exact=0 and exact=false -> preview',
+      ex('1').params?.exact === true && ex('0').ok && ex('0').params.exact === false && ex('false').ok && ex('false').params.exact === false);
+    // mutant: drop the enum check on exact -> exact=yes parses as preview
+    check('input: exact=yes -> 400 bad_request', !ex('yes').ok && ex('yes').status === 400 && ex('yes').code === 'bad_request');
+    // mutant: accept only '1' as exact -> the batch item { exact: true } (sent as "true") parses as preview
+    const bb = parseBatchBody({ requests: [{ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000', exact: true }] });
+    const bq = bb.ok ? parseQuoteParams(bb.items[0]) : bb;
+    check('input: batch item with exact: true -> exact mode', bq.ok && bq.params.exact === true);
   }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
