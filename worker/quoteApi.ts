@@ -192,7 +192,7 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   const rawSlip = searchParams.get('slippageBps');
   if (rawSlip !== null) {
     const n = Number(rawSlip);
-    if (!Number.isInteger(n) || n < 0 || n > 5_000) {
+    if (!/^\d+$/.test(rawSlip) || !Number.isInteger(n) || n < 0 || n > 5_000) {
       return err(400, 'bad_slippage', 'slippageBps must be an integer between 0 and 5000');
     }
     slippageBps = n;
@@ -202,7 +202,7 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   const rawDl = searchParams.get('deadlineSec');
   if (rawDl !== null) {
     const n = Number(rawDl);
-    if (!Number.isInteger(n) || n < 10 || n > MAX_DEADLINE_SEC) {
+    if (!/^\d+$/.test(rawDl) || !Number.isInteger(n) || n < 10 || n > MAX_DEADLINE_SEC) {
       return err(400, 'bad_deadline', `deadlineSec must be an integer between 10 and ${MAX_DEADLINE_SEC}`);
     }
     deadlineSec = n;

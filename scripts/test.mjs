@@ -409,6 +409,19 @@ try {
     check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
       !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
   }
+  // ── Input validation: slippageBps and deadlineSec are decimal integers, nothing Number() also reads. ──
+  {
+    const prepQ = (k, v) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', [k]: v }));
+    const odd = ['', ' ', '0x32', '5e1', ' 50 ', '50.0', '+50'];
+    // mutant: drop the decimal-digits test before Number(slippageBps) -> '' reads as 0 and '0x32' as 50
+    check('input: prepare slippageBps not written in decimal digits -> 400 bad_slippage',
+      odd.every((v) => { const r = prepQ('slippageBps', v); return !r.ok && r.status === 400 && r.code === 'bad_slippage'; }));
+    check('input: prepare slippageBps=50 -> prepared', prepQ('slippageBps', '50').ok);
+    // mutant: drop the decimal-digits test before Number(deadlineSec) -> '0x3c' reads as 60
+    check('input: prepare deadlineSec not written in decimal digits -> 400 bad_deadline',
+      ['', '0x3c', '6e1', ' 60 ', '60.0'].every((v) => { const r = prepQ('deadlineSec', v); return !r.ok && r.status === 400 && r.code === 'bad_deadline'; }));
+    check('input: prepare deadlineSec=60 -> prepared', prepQ('deadlineSec', '60').ok);
+  }
   // ── Input validation: a chain that is sent must resolve; Base is the tape default only when none is sent. ──
   {
     const { handleTape } = await load('worker/quoteApi.ts');
