@@ -33,6 +33,8 @@ Token finder: `GET /api/token/find?chain=base&query=PEPE` returns unverified pro
 
 Remote MCP tools: `prepare_quote` (with `usd: true` it also returns `usd.in`; `blockHash` pins it), `decode_quote` (returns `usdOut`), `decode_usd_value` (decodes a USD call result: `request`, `result` and the optional `blockHash`, pure), `get_deployments`, `get_abi`.
 
+Base Builder Code: on Base (chain 8453) the `tx.data` that `POST /api/quote/decode` returns, and the one `decode_quote` returns on the remote MCP, ends with an ERC-8021 data suffix carrying the BlazePhoenix Base Builder Code (`bc_rr7fua1b`), so Base can attribute the volume. The Router's ABI decoder ignores trailing calldata, so the swap settles identically with or without it. Other chains are unchanged.
+
 ## Docs
 
 - [README](https://raw.githubusercontent.com/blazephoenixxyz-crypto/Blaze-Phoenix-API/main/README.md): endpoints, cost and limits, layout, how this tree relates to production
