@@ -439,6 +439,30 @@ try {
     check('input: decode request.recipient 0x000…000 -> 400 bad_recipient', (() => { const d = decodeQuote(dreq(Z), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_recipient'; })());
     check('input: decode request.recipient non-zero passes the recipient check', decodeQuote(dreq(R), '0x').code !== 'bad_recipient');
   }
+  // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
+  // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
+  // that pulls the wrapped token while the request says the native coin is paid.
+  {
+    const set2 = DEPLOYMENTS.versions.find((v) => v.version === '2.0.0').chains[8453];
+    const saved = { ...set2 };
+    Object.assign(set2, {
+      core: '0x00000000000000000000000000000000000000c0', hub: '0x00000000000000000000000000000000000000a1',
+      solver: '0x00000000000000000000000000000000000000a2', router: '0x00000000000000000000000000000000000000a3',
+      quoter: '0x00000000000000000000000000000000000000a4',
+    });
+    try {
+      const R = '0x00000000000000000000000000000000000000b0';
+      const enc = (fn, nativeIn) => decodeQuote({ chainId: 8453, version: '2.0.0', fn, tokenIn: base.weth, tokenOut: base.usdc,
+        amountIn: '1000000', nativeIn, recipient: R, deadline: '9999999999' }, '0x');
+      // mutant: drop the nativeIn test from the previewAndEncode guard in parsePreparedRequest -> the pair is decoded
+      check('input: decode previewAndEncode/WithMinOut with nativeIn: true -> 400 bad_request',
+        ['previewAndEncode', 'previewAndEncodeWithMinOut'].every((fn) => { const d = enc(fn, true); return !d.ok && d.status === 400 && d.code === 'bad_request' && /nativeIn/.test(d.message); }));
+      check('input: decode previewAndEncode with nativeIn: false passes the guard',
+        ['previewAndEncode', 'previewAndEncodeWithMinOut'].every((fn) => { const d = enc(fn, false); return !/nativeIn/.test(d.message ?? '') && d.code !== 'bad_version'; }));
+    } finally {
+      Object.assign(set2, saved);
+    }
+  }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
   // case CREATE produces from one deployer and nonce, so only the chainId and the code tell them apart.

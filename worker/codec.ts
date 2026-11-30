@@ -301,8 +301,8 @@ export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedReq
   }
   if (r.recipient !== undefined && r.deadline === undefined) return bad('bad_deadline', 'request.deadline missing');
   const fn = r.fn as QuoterFn;
-  if (fn.startsWith('previewAndEncode') && (!isV2(dep.version) || r.recipient === undefined)) {
-    return bad('bad_request', `${fn} needs a 2.x deployment and a recipient`);
+  if (fn.startsWith('previewAndEncode') && (!isV2(dep.version) || r.recipient === undefined || r.nativeIn === true)) {
+    return bad('bad_request', `${fn} needs a 2.x deployment and a recipient, and no nativeIn (it encodes a token-in swap with value 0)`);
   }
   return {
     ok: true,
