@@ -409,6 +409,27 @@ try {
     check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
       !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
   }
+  // ── Upstream calls: a non-2xx answer's body is cancelled, not left open, before moving on. ──
+  {
+    const { rpcJson: rpcJ, handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
+    const { resolveSymbolViaDex } = await load('src/lib/symbolResolve.ts');
+    const realFetch = globalThis.fetch;
+    let sent = 0;
+    let cancelled = 0;
+    globalThis.fetch = async () => { sent++; return new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 503 }); };
+    const run = async (f) => { sent = 0; cancelled = 0; try { await f(); } catch { /* counted below */ } return sent > 0 && cancelled === sent; };
+    try {
+      // mutant: drop the body cancel before `continue` in rpcJson -> each refused endpoint's body stays open
+      check('upstream: rpcJson cancels the body of every non-2xx endpoint it skips', await run(() => rpcJ(8453, 'eth_blockNumber', [])));
+      // mutant: drop the body cancel before `continue` in ethCall -> the first-party quote leaves bodies open
+      check('upstream: first-party quote cancels the body of every non-2xx eth_call answer',
+        await run(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
+      // mutant: drop the body cancel before returning undefined in resolveSymbolViaDex
+      check('upstream: resolveSymbolViaDex cancels the body of a non-2xx DexScreener answer', await run(() => resolveSymbolViaDex(8453, 'PEPE')));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
   // ── RPC answers: the chain tip is read only from a 0x-prefixed hex quantity. ──
   {
     const { handleTape, handleStats } = await load('worker/quoteApi.ts');

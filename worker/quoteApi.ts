@@ -277,7 +277,7 @@ async function ethCall(
           jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'],
         }),
       });
-      if (!res.ok) continue;
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
       const body = (await res.json()) as {
         result?: `0x${string}`;
         error?: { message?: string; data?: `0x${string}` };
@@ -941,7 +941,7 @@ export async function rpcJson(chainId: SupportedChainId, method: string, params:
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       });
-      if (!res.ok) continue;
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
       const body = (await res.json()) as { result?: unknown };
       if (body.result !== undefined) return body.result;
     } catch { /* next endpoint */ } finally { clearTimeout(timer); }
