@@ -586,8 +586,9 @@ export async function handleDecode(request: Request): Promise<Response> {
       return json(400, { ok: false, code: 'too_many', error: `items: 1–${MAX_PREPARE_BATCH}` });
     }
     const results = body.items.map((it) => {
-      const r = decodeQuote((it as { request?: unknown })?.request, (it as { result?: unknown })?.result);
-      return r.ok ? r.body : { ok: false, code: r.code, error: r.message };
+      const req = (it as { request?: unknown })?.request;
+      const r = decodeQuote(req, (it as { result?: unknown })?.result);
+      return r.ok ? attachUsdOut(req, r.body) : { ok: false, code: r.code, error: r.message };
     });
     return json(200, { ok: true, count: results.length, results });
   }

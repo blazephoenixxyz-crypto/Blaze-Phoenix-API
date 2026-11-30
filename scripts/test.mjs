@@ -912,6 +912,16 @@ try {
     const dq = callTool('decode_quote', { request: prepMcp.body.request, result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [qpv, qpv.route, false] }) });
     check('usd MCP: prepare_quote usd:true -> decode_quote carries usdOut valuing tokenOut at amountOut',
       !prepMcp.isError && !dq.isError && dq.body.usdOut?.request?.token === base.usdc && dq.body.usdOut.request.amountIn === dq.body.amountOut);
+    // The batch form of /api/quote/decode answers each item as the single form does.
+    // mutant: return r.body without attachUsdOut in the handleDecode items branch -> no usdOut per item
+    const qres = encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [qpv, qpv.route, false] });
+    const batchDec = async (req) => (await handleDecode(new Request('https://blazephoenix.xyz/api/quote/decode',
+      { method: 'POST', body: JSON.stringify({ items: [{ request: req, result: qres }] }) }))).json();
+    const bU = (await batchDec(withUsd.body.request)).results?.[0];
+    check('usd REST: decode items[] with request.usd = true -> each item carries usdOut valuing tokenOut at amountOut',
+      bU?.ok === true && bU.usdOut?.request?.token === base.usdc && bU.usdOut.request.amountIn === bU.amountOut);
+    const bP = (await batchDec(plain.body.request)).results?.[0];
+    check('usd REST: decode items[] without request.usd -> no usdOut', bP?.ok === true && !('usdOut' in bP));
     // blockHash on every surface (mutant: REST/MCP drop the blockHash)
     const hh = `0x${'cd'.repeat(32)}`;
     const withH = prepareFromParams(sp(`chain=base&in=WETH&out=USDC&amountIn=1000000000000000000&usd=1&blockHash=${hh}`));
