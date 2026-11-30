@@ -40,7 +40,7 @@ import { BLOCK_TIME_SEC } from '../src/config/blockTime';
 import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
-  prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
+  prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
   minOutFor, DEFAULT_SLIPPAGE_BPS,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
@@ -956,9 +956,8 @@ async function chainStats(chainId: SupportedChainId) {
     windowBlocks: Number(STATS_SPAN[chainId]),
     windowHoursApprox: Math.round((Number(STATS_SPAN[chainId]) * SECS_PER_BLOCK[chainId]) / 360) / 10,
   };
-  const tipHex = (await rpcJson(chainId, 'eth_blockNumber', [])) as string | undefined;
-  if (!tipHex) return { ...base, ok: false as const };
-  const tip = BigInt(tipHex);
+  const tip = hexQuantity(await rpcJson(chainId, 'eth_blockNumber', []));
+  if (tip === null) return { ...base, ok: false as const };
   const from = tip > STATS_SPAN[chainId] ? tip - STATS_SPAN[chainId] : 0n;
   const range = { fromBlock: `0x${from.toString(16)}`, toBlock: 'latest' };
   // "Execution beat the quote" is measured per generation, never assumed:
@@ -1022,9 +1021,8 @@ export async function handleTape(url: URL): Promise<Response> {
   const hit = await edgeGet(CACHE_KEY);
   if (hit) return json(200, hit, 60);
   const c = CHAINS[chainId];
-  const tipHex = (await rpcJson(chainId, 'eth_blockNumber', [])) as string | undefined;
-  if (!tipHex) return json(502, { ok: false, error: 'rpc unreachable' });
-  const tip = BigInt(tipHex);
+  const tip = hexQuantity(await rpcJson(chainId, 'eth_blockNumber', []));
+  if (tip === null) return json(502, { ok: false, error: 'rpc unreachable' });
   const span = STATS_SPAN[chainId];
   const swaps: { txHash: string; user: string; tokenIn: string; tokenOut: string; amountIn: string; amountOut: string; legs: number; blockNumber: string }[] = [];
   let to = tip;

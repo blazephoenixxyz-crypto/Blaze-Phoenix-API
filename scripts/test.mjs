@@ -409,6 +409,34 @@ try {
     check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
       !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
   }
+  // ── RPC answers: the chain tip is read only from a 0x-prefixed hex quantity. ──
+  {
+    const { handleTape, handleStats } = await load('worker/quoteApi.ts');
+    const realFetch = globalThis.fetch;
+    let tipAnswer;
+    globalThis.fetch = async (_url, init) => {
+      const { method } = JSON.parse(init?.body ?? '{}');
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: method === 'eth_blockNumber' ? tipAnswer : [] }), { status: 200 });
+    };
+    try {
+      const tapeAt = async (tip) => { tipAnswer = tip; try { return (await handleTape(new URL('https://blazephoenix.xyz/api/tape?chain=base'))).status; } catch { return 'threw'; } };
+      const odd = [];
+      for (const t of ['12', '0x', ' 0x10', '0x10 ', '0xzz', 16]) odd.push(await tapeAt(t));
+      // mutant: BigInt(tipHex) without the hex-quantity test in handleTape -> '12' reads as block 12, '0x' throws
+      check('rpc: /api/tape with an eth_blockNumber that is not a 0x hex quantity -> 502, never a tip', odd.every((s) => s === 502));
+      check('rpc: /api/tape with eth_blockNumber 0x10 -> 200', (await tapeAt('0x10')) === 200);
+      const statsAt = async (tip) => { tipAnswer = tip; try { return (await (await handleStats()).json()).chains; } catch { return 'threw'; } };
+      const oddStats = [];
+      for (const t of ['12', '0x', '0xzz']) oddStats.push(await statsAt(t));
+      // mutant: BigInt(tipHex) without the hex-quantity test in chainStats -> '12' is scanned as a tip
+      check('rpc: /api/stats with an eth_blockNumber that is not a 0x hex quantity -> every chain ok: false',
+        oddStats.every((cs) => Array.isArray(cs) && cs.length > 0 && cs.every((c) => c.ok === false)));
+      const goodStats = await statsAt('0x10');
+      check('rpc: /api/stats with eth_blockNumber 0x10 -> chains scanned', Array.isArray(goodStats) && goodStats.some((c) => c.ok === true));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
   // ── Input validation: slippageBps and deadlineSec are decimal integers, nothing Number() also reads. ──
   {
     const prepQ = (k, v) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', [k]: v }));

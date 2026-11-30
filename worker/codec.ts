@@ -273,6 +273,8 @@ export const UINT256_MAX = (1n << 256n) - 1n;
 /** The ONE integer-string rule of the API: decimal digits, no sign, and <= 2^256-1 (78 digits alone
  *  admit values above it). Every entry point (REST, decode, the OpenAPI pattern's limit) shares it. */
 export const isUint256Str = (s: string): boolean => INT.test(s) && BigInt(s) <= UINT256_MAX;
+/** A JSON-RPC quantity as nodes send it (0x-prefixed hex, at most 256 bits), else null. */
+export const hexQuantity = (v: unknown): bigint | null => (typeof v === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(v) ? BigInt(v) : null);
 const FNS: readonly QuoterFn[] = ['previewPlan', 'previewPlanWithMinOut', 'previewPlanExact', 'previewAndEncode', 'previewAndEncodeWithMinOut'];
 
 type Fail = { ok: false; status: number; code: string; message: string };
