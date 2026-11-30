@@ -239,6 +239,13 @@ try {
   check('preview: a hop output that is not the sum of its legs -> result_mismatch', refused(preview(legOff, pack(legOff, down)), /sum of its legs/));
   const totalOff = { ...live, totalOut: T + 1_000n };
   check('preview: a totalOut that is not the last hop output -> result_mismatch', refused(preview(totalOff, pack(totalOff, down)), /last hop/));
+  // mutant: drop the routeIsConsistent test in previewMismatches -> a WETH->USDC preview answers a request for another pair
+  check('input: preview whose route does not connect the requested tokenIn -> tokenOut -> result_mismatch 422',
+    refused(honest, /does not connect/, { ...req1, tokenOut: base.weth }) && refused(honest, /does not connect/, { ...req1, tokenIn: base.usdc, tokenOut: base.weth }) && decode(honest, req1).ok);
+  // mutant: drop the hops.length > 0 guard -> the Quoter's empty no-route preview turns into result_mismatch
+  { const e = { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false };
+    const d = decode(preview(e, { grossOut: 0n, protocolFee: 0n, safetyBuffer: 0n, netOut: 0n }));
+    check('input: preview with an empty route still decodes, verdict blocked', d.ok && d.body.checks.verdict === 'blocked'); }
   // The exact pass holds the same sums (previewPlanExact returns the route and, on 1.x, its total).
   const exact = (r) => decodeQuote({ ...req1, fn: 'previewPlanExact' },
     encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...r, singleOut: r.totalOut }, r.totalOut] }));

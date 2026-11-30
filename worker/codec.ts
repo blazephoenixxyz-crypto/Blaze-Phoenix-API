@@ -335,6 +335,8 @@ export function previewMismatches(pv: Preview, req: PreparedRequest): string[] {
   if (pv.effectiveMinOut !== (pv.userMinOut > pv.ironFloor ? pv.userMinOut : pv.ironFloor)) out.push('effectiveMinOut is not max(userMinOut, ironFloor)');
   if (pv.netOut > pv.grossOut) out.push('netOut above grossOut');
   if (pv.canExecute && pv.netOut < pv.effectiveMinOut) out.push('executable below its own minimum');
+  // An empty route is the Quoter's no-route answer (blocked by the Phoenix Check); a non-empty one must answer this pair.
+  if (pv.route.hops.length > 0 && !routeIsConsistent(pv.route, req.tokenIn, req.tokenOut)) out.push('route does not connect tokenIn → tokenOut');
   if (overspends(pv.route, BigInt(req.amountIn))) out.push('route spends more than the requested amountIn');
   out.push(...routeSumMismatches(pv.route), ...packMismatches(pv, req.version));
   return out;
