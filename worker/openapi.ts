@@ -151,7 +151,9 @@ const USD_SCHEMA = {
     marginalUnitPrice: { type: 'string', description: 'dollars per whole token at the reference size, 18 decimals, or "not measured"' },
     marginalUsdValue: { type: ['string', 'null'], description: 'amountIn at the marginal price, in dollar-token units (rounded down); null when not measured' },
     marginalUsd: { type: 'string', description: 'marginalUsdValue in dollars, or "not measured"' },
-    impactBps: { type: ['integer', 'null'], description: 'price impact of the amount: 1 - usdValue / marginalUsdValue, in basis points, signed, truncated toward zero; '
+    impactBps: { type: ['integer', 'null'], description: 'price impact of the amount: 1 - usdValue / (amountIn * referenceUsd / referenceSize), in basis points, signed, truncated toward zero; '
+      + 'the denominator is the unrounded value of amountIn at the marginal price (marginalUsdValue is that value rounded down), with referenceSize and '
+      + 'referenceUsd the amountIn and usdValue of the chosen rung of reference (amountIn itself for the dollar token); '
       + 'both readings carry the same fee; null when either side is not measured' },
     reference: { type: ['object', 'null'], description: 'the reference ladder (rungs: amountIn, usdValue = min over its vias, vias), chosen rung, final, '
       + 'and reason when no marginal price; null for the dollar token itself' },
