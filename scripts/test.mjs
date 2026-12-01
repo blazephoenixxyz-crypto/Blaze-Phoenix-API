@@ -696,7 +696,7 @@ try {
     // A throw is a red check of its own (code 'threw'), never a crash that hides which guard broke.
     const decodeUsd = (req, res, hash) => { try { return decodeUsdRaw(req, res, hash); } catch (e) { return { ok: false, code: 'threw', message: String(e?.message ?? e) }; } };
     const { callTool, MCP_TOOLS } = await load('worker/mcp.ts');
-    const { parseAbi, decodeFunctionData: dfd, encodeFunctionResult: efr, encodeErrorResult } = await import('viem');
+    const { parseAbi, decodeFunctionData: dfd, encodeFunctionResult: efr, decodeFunctionResult: dfr, encodeErrorResult } = await import('viem');
     const MC = parseAbi([
       'struct Call3 { address target; bool allowFailure; bytes callData; }',
       'struct Result { bool success; bytes returnData; }',
@@ -720,17 +720,70 @@ try {
     };
     const agg = (entries) => efr({ abi: MC, functionName: 'aggregate3', result: entries });
     const callsOf = (body) => dfd({ abi: MC, data: body.call.data }).args[0];
+    // The reference ladder of the marginal price runs in the LAST calls, each pinned at the block hash of the
+    // first one. `ladderAnswer` prices every ladder leg at 1.5 USD per whole T (T -> WETH 5e-4 WETH;
+    // WETH -> USDC 3000). `answerPart` answers one prepared later call: a value part (header block,
+    // decimals(T), decimals(D)) from `entries` in main's stage-2 layout [block, dT, dD, ...legs of every via],
+    // matched by calldata; a ladder part (header block only) with `lad`. `runParts` keeps answering `next`
+    // until the sequence completes; decodeUsd2 runs stage 1 at the block hash `hash` and then every part.
+    const H0 = `0x${'c1'.repeat(32)}`;
+    const WETHS = Object.values(CHAINS).map((c) => c.weth.toLowerCase());
+    const ladderAnswer = (c) => {
+      const [ti, to, a] = dfd({ abi: QUOTER_ABI, data: c.callData }).args;
+      return pp([ti, to], a, WETHS.includes(to.toLowerCase()) ? (a * 5n) / 10_000n : WETHS.includes(ti.toLowerCase()) ? (a * 3_000_000_000n) / ONE : (a * 1_500_000n) / ONE);
+    };
+    const { encodeFunctionData: efd } = await import('viem');
+    const viaLegData = (req) => req.vias.flatMap((v) => (v.path.length === 2 ? [[v.path[0], v.path[1], BigInt(req.amountIn)]]
+      : [[v.path[0], v.path[1], BigInt(req.amountIn)], [v.path[1], v.path[2], BigInt(v.ref)]]))
+      .map((args) => efd({ abi: QUOTER_ABI, functionName: 'previewPlan', args }).toLowerCase());
+    const isValuePart = (nx) => callsOf(nx)[1]?.callData === '0x313ce567';
+    const answerPart = (nx, entries, lad = ladderAnswer) => {
+      const cs = callsOf(nx);
+      const blk = entries?.[0] ?? blockOf(BigInt(nx.request.blockNumber));
+      if (!isValuePart(nx)) return agg([blk, ...cs.slice(1).map(lad)]);
+      const keys = viaLegData(nx.request);
+      return agg([blk, entries[1], entries[2], ...cs.slice(3).map((c) => entries[3 + keys.indexOf(c.callData.toLowerCase())] ?? fail())]);
+    };
+    const runParts = (out, entries, lad, seen = []) => {
+      for (let i = 0; i < 12 && out.ok && out.body.complete === false; i++) {
+        seen.push(out.body.next);
+        out = decodeUsd(out.body.next.request, answerPart(out.body.next, entries, lad));
+      }
+      return out;
+    };
+    const decodeUsd2 = (req, res, hash = H0, lad) => runParts(decodeUsd(req, res, hash), undefined, lad);
     const A = 2n * ONE;
     const p1 = prepareUsd(8453, null, T, A);
     const r1 = p1.body.request;
     // Parity vector, the same numbers as the SDK test: dT 18, dD 6, A 2e18; direct 5000000;
-    // T->WETH 1e15, WETH->USDC(1e18) 3000000000 -> WETH via 3000000 -> value 3000000, "3", unit "1.5".
+    // T->WETH 1e15, WETH->USDC(1e18) 3000000000 -> WETH via 3000000 -> value 3000000, "3".
+    // The unit price is the marginal price read on the reference ladder of the second call, never
+    // usdValue / A: with no reference measured it is "not measured" (it was "1.5", the average, in one call).
     const parityEntries = [blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)];
-    const par = decodeUsd(r1, agg(parityEntries));
-    // mutant M-j: min -> max over vias (b < a -> b > a)
-    check('usd parity vector: value 3000000, usd "3", unitPrice "1.5", label USD (via USDC), one request',
-      par.ok && par.body.usdValue === '3000000' && par.body.usd === '3' && par.body.unitPrice === '1.5'
-      && par.body.label === 'USD (via USDC)' && par.body.rpc.requests === 1 && par.body.blockNumber === String(BLOCK));
+    const par1 = decodeUsd(r1, agg(parityEntries));
+    // No block hash: the value as before the ladder (one call, complete), the marginal fields "not measured".
+    // mutant: a hashless stage 1 returns the ladder at 'latest' (unpinned) or nulls the value
+    check('usd parity vector stage 1 without blockHash: complete in one call (as before), value 3000000, unitPrice "not measured" with the blockHash reason',
+      par1.ok && par1.body.complete === true && par1.body.usdValue === '3000000' && par1.body.usd === '3' && par1.body.unitPrice === 'not measured'
+      && par1.body.marginalUnitPrice === 'not measured' && par1.body.impactBps === null && /blockHash/.test(par1.body.reference?.reason ?? '')
+      && par1.body.rpc.requests === 1 && callsOf(p1.body).length === 6);
+    const par1h = decodeUsd(r1, agg(parityEntries), H0);
+    // mutant: stage 1 completes for a token whose decimals() read (no ladder); mutant: ladder joined to a value call
+    check('usd parity vector stage 1 at a block hash: `next` is ladder part 1 of 2 (header block only, 2 rungs x 2 legs), pinned at the hash, prior = [stage-1 hex]',
+      par1h.ok && par1h.body.complete === false && par1h.body.next.request.stage === 2 && par1h.body.next.request.vias.length === 2
+      && par1h.body.next.request.tokenDecimals === 18 && JSON.stringify(par1h.body.next.rpcRequest.params[1]) === JSON.stringify({ blockHash: H0, requireCanonical: true })
+      && par1h.body.next.request.blockNumber === String(BLOCK) && JSON.stringify(par1h.body.next.request.prior) === JSON.stringify([agg(parityEntries)])
+      && !isValuePart(par1h.body.next) && callsOf(par1h.body.next).length === 1 + 2 * 2);
+    const parNoRef = decodeUsd2(r1, agg(parityEntries), undefined, () => fail());
+    // mutant M-j: min -> max over vias (b < a -> b > a); mutant: unitPrice := usdValue / amountIn
+    check('usd parity vector, no reference rung measured: value 3000000, usd "3", unitPrice "not measured" (was "1.5"), label USD (via USDC), three requests',
+      parNoRef.ok && parNoRef.body.complete && parNoRef.body.usdValue === '3000000' && parNoRef.body.usd === '3' && parNoRef.body.unitPrice === 'not measured'
+      && parNoRef.body.marginalUsdValue === null && parNoRef.body.impactBps === null && parNoRef.body.reference?.reason === 'no reference rung measured'
+      && parNoRef.body.label === 'USD (via USDC)' && parNoRef.body.rpc.requests === 3 && parNoRef.body.blockNumber === String(BLOCK));
+    const par = decodeUsd2(r1, agg(parityEntries));
+    check('usd parity vector, ladder at 1.5 USD per T: rung 1 (1e17) final, unitPrice = marginalUnitPrice "1.5", marginalUsd "3", impactBps 0',
+      par.ok && par.body.unitPrice === '1.5' && par.body.marginalUnitPrice === '1.5' && par.body.marginalUsd === '3' && par.body.impactBps === 0
+      && par.body.reference.chosen === 1 && par.body.reference.final === true && par.body.reference.rungs.map((g) => g.amountIn).join() === [10n ** 14n, 10n ** 17n, A].join());
     // mutant: bps = diff*10000/min instead of /max
     check('usd parity vector: spread {min 3000000, max 5000000, diff 2000000, bps 4000}',
       par.ok && JSON.stringify(par.body.spread) === JSON.stringify({ min: '3000000', max: '5000000', diff: '2000000', bps: '4000' }));
@@ -743,28 +796,28 @@ try {
       p1.body.call.to === MULTICALL3 && c1.length === 6 && c1[0].target === MULTICALL3 && c1.slice(3).every((c) => c.target === DEPLOYMENTS.versions.find((d) => d.version === '1.0.0').chains[8453].quoter)
       && c1.every((c) => c.allowFailure === true) && p1.body.rpcRequest.params[1] === 'latest');
     // agree: both vias equal -> spread bps 0 (mutant: spread only from 3 measured vias)
-    const agree = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 3_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    const agree = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 3_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
     check('usd agree: two equal vias -> spread bps 0, value 3000000', agree.ok && agree.body.usdValue === '3000000' && agree.body.spread?.bps === '0');
     // one via reverts inside the multicall (mutant: drop the success test -> "undecodable", not the reason)
     const revert = encodeErrorResult({ abi: parseAbi(['error Error(string)']), errorName: 'Error', args: ['no route'] });
-    const one = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), fail(revert), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    const one = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), fail(revert), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
     check('usd one via reverts: not measured with the decoded reason; the value comes from the other via, no spread',
       one.ok && one.body.vias[0].status === 'not measured' && /call reverted: Error\(no route\)/.test(one.body.vias[0].reason)
       && one.body.usdValue === '3000000' && one.body.spread === null);
     // all fail (mutant: no measured via -> 0n instead of null)
-    const none = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), fail(), fail(), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    const none = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), fail(), fail(), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]), undefined, () => fail());
     check('usd all vias fail: usdValue null, usd and unitPrice "not measured", never 0',
       none.ok && none.body.usdValue === null && none.body.usd === 'not measured' && none.body.unitPrice === 'not measured' && !JSON.stringify(none.body).includes('"usd":"0"'));
     // empty route and netOut 0 (mutant: drop the netOut === 0 test -> a measured via worth 0)
-    const zero = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 0n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 0n)]));
+    const zero = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 0n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 0n)]));
     check('usd netOut 0 on every via: not measured (absent is not zero)',
       zero.ok && zero.body.usdValue === null && zero.body.vias.every((v) => v.status === 'not measured' && /netOut is 0/.test(v.reason)));
     const empty = ok(efr({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [{ route: { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false }, grossOut: 0n, protocolFee: 0n, safetyBuffer: 0n, netOut: 7n, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 0n, hops: 0n, legs: 0n, topology: 0, bridgeUsed: ZERO, canExecute: false }, { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false }, false] }));
     // mutant: drop the hops.length === 0 test (netOut 7 with no route would count)
-    const emp = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), empty, fail(), fail()]));
+    const emp = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), empty, fail(), fail()]));
     check('usd empty route: not measured even when netOut is non-zero', emp.ok && emp.body.vias[0].reason === 'empty route' && emp.body.usdValue === null);
     // mutant: drop the routeIsConsistent test (a route for other tokens would be priced)
-    const wrong = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([base.weth, base.usdc], A, 5_000_000n), fail(), fail()]));
+    const wrong = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([base.weth, base.usdc], A, 5_000_000n), fail(), fail()]));
     check('usd a route that does not connect the leg tokens is not measured', wrong.ok && /does not connect/.test(wrong.body.vias[0].reason) && wrong.body.usdValue === null);
     // A = 0 and A > uint128 (mutant: drop the upper bound)
     check('usd amount 0 and 2^128 refused (bad_amount) at prepare and at decode, never a value of 0',
@@ -799,17 +852,17 @@ try {
     check('usd route-discovered X: stage 1 returns `next` with 3 vias, pinned at the stage-1 block hash with requireCanonical, ref = the X spent by the route',
       disc.ok && disc.body.complete === false && nx.request.vias.length === 3 && JSON.stringify(nx.rpcRequest.params[1]) === pinOf(HASH)
       && nx.request.blockHash === HASH && nx.request.blockNumber === String(BLOCK)
-      && nx.request.vias[2].path[1].toLowerCase() === X(0).toLowerCase() && nx.request.vias[2].ref === String(40n * ONE) && callsOf(nx).length === 3 + 1 + 2 + 2);
+      && nx.request.vias[2].path[1].toLowerCase() === X(0).toLowerCase() && nx.request.vias[2].ref === String(40n * ONE) && callsOf(nx).length === 3 + 1 + 2 + 2 && isValuePart(nx));
     const st2 = [blockOf(), dec(18), dec(6), pp([T, X(0), base.usdc], A, 5_000_000n, [A, 40n * ONE]), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n), pp([T, X(0)], A, 40n * ONE), pp([X(0), base.usdc], 40n * ONE, 4_000_000n)];
-    const fin = decodeUsd(nx.request, agg(st2));
-    check('usd stage 2: three vias from one block, rpc.requests 2, value = min (3000000), X via 4000000',
-      fin.ok && fin.body.complete && fin.body.rpc.requests === 2 && fin.body.vias.length === 3 && fin.body.vias[2].usd === '4000000' && fin.body.usdValue === '3000000');
+    const fin = runParts(disc, st2);
+    check('usd stage 2: three vias from one block (one value call of 8, as before the ladder), then 2 ladder calls: rpc.requests 4, value = min (3000000), X via 4000000',
+      fin.ok && fin.body.complete && fin.body.rpc.requests === 4 && fin.body.vias.length === 3 && fin.body.vias[2].usd === '4000000' && fin.body.usdValue === '3000000');
     // mutant: drop the pinned-block check
     const stale = decodeUsd(nx.request, agg([blockOf(BLOCK + 1n), ...st2.slice(1)]));
     check('usd stage 2 from another block is refused (result_mismatch), never mixed blocks', !stale.ok && stale.code === 'result_mismatch');
     // caller cannot add a via that is an anchor (mutant: drop the seen-set test)
     const forged = { ...nx.request, vias: [...nx.request.vias.slice(0, 2), { path: [T, base.weth, base.usdc], ref: '1' }] };
-    check('usd stage 2 refuses a discovered via through WETH or the dollar token', decodeUsd(forged, agg(st2)).code === 'bad_request');
+    check('usd stage 2 refuses a discovered via through WETH or the dollar token', decodeUsd(forged, answerPart(nx, st2)).code === 'bad_request');
     // cap 8 (mutant: room = MAX_VIAS instead of MAX_VIAS - vias already there)
     const many = [T, ...Array.from({ length: 9 }, (_, i) => X(i)), base.usdc];
     const cap = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp(many, A, 5_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]), HASH);
@@ -833,7 +886,7 @@ try {
       return agg(callsOf(body).map((c, i) => {
         if (c.target.toLowerCase() === ARBSYS_ADDR) return arb ? blockOf(tag) : ok('0x');
         if (c.target.toLowerCase() === MULTICALL3.toLowerCase()) return blockOf(arb ? L1_BLOCK : tag);
-        return rest[i - 1];
+        return rest[i - 1] ?? ladderAnswer(c);
       }));
     };
     // Arbitrum, two stages (mutant: Multicall3.getBlockNumber on every chain -> stage 1 reports the
@@ -844,9 +897,13 @@ try {
       const s1 = pa.ok ? decodeUsd(pa.body.request, nodeAt(42161, pa.body, TAG, [dec(18), dec(6),
         pp([T, X(0), aU], A, 5_000_000n, [A, 40n * ONE]), pp([T, aW], A, 10n ** 15n), pp([aW, aU], ONE, 3_000_000_000n)]), HASH) : pa;
       const nxa = s1.ok ? s1.body.next : undefined;
-      const s2 = nxa ? decodeUsd(nxa.request, nodeAt(42161, nxa, TAG, [dec(18), dec(6),
-        pp([T, X(0), aU], A, 5_000_000n, [A, 40n * ONE]), pp([T, aW], A, 10n ** 15n), pp([aW, aU], ONE, 3_000_000_000n),
-        pp([T, X(0)], A, 40n * ONE), pp([X(0), aU], 40n * ONE, 4_000_000n)])) : s1;
+      // every later call, the ladder parts included, reads its block from ArbSys (a Multicall3 header answers the L1 block)
+      const restA = [dec(18), dec(6), pp([T, X(0), aU], A, 5_000_000n, [A, 40n * ONE]), pp([T, aW], A, 10n ** 15n), pp([aW, aU], ONE, 3_000_000_000n),
+        pp([T, X(0)], A, 40n * ONE), pp([X(0), aU], 40n * ONE, 4_000_000n)];
+      let s2 = s1;
+      for (let i = 0; i < 12 && s2.ok && s2.body.complete === false; i++) {
+        s2 = decodeUsd(s2.body.next.request, nodeAt(42161, s2.body.next, TAG, isValuePart(s2.body.next) ? restA : []));
+      }
       check('usd Arbitrum: the block is ArbSys.arbBlockNumber (the block RPC tags count), not the L1 block.number; stage 2 is pinned to it and completes there',
         pa.ok && callsOf(pa.body)[0].target.toLowerCase() === ARBSYS_ADDR && callsOf(pa.body)[0].callData === '0xa3b1b31d'
         && s1.ok && s1.body.blockNumber === String(TAG) && nxa?.request.blockNumber === String(TAG) && JSON.stringify(nxa?.rpcRequest.params[1]) === pinOf(HASH)
@@ -856,13 +913,13 @@ try {
     if (rh) {
       const rU = CHAINS[4663].usdc;
       const pr = prepareUsd(4663, null, T, A);
-      const vr = decodeUsd(pr.body.request, nodeAt(4663, pr.body, 0x200n, [dec(18), dec(6), pp([T, rU], A, 2_000_000n), fail(), fail()]));
+      const vr = decodeUsd2(pr.body.request, nodeAt(4663, pr.body, 0x200n, [dec(18), dec(6), pp([T, rU], A, 2_000_000n), fail(), fail()]));
       check('usd Robinhood Chain: the block is read from ArbSys, the reported block is the tag block',
         callsOf(pr.body)[0].target.toLowerCase() === ARBSYS_ADDR && vr.ok && vr.body.blockNumber === '512' && vr.body.usdValue === '2000000');
     }
     // Base keeps Multicall3.getBlockNumber; 0x64 has no code there (mutant: ArbSys on every chain)
     {
-      const vb = decodeUsd(r1, nodeAt(8453, p1.body, BLOCK, parityEntries.slice(1)));
+      const vb = decodeUsd2(r1, nodeAt(8453, p1.body, BLOCK, parityEntries.slice(1)));
       check('usd Base: the block is Multicall3.getBlockNumber, not ArbSys',
         callsOf(p1.body)[0].target === MULTICALL3 && vb.ok && vb.body.blockNumber === String(BLOCK) && vb.body.usdValue === '3000000');
     }
@@ -899,7 +956,7 @@ try {
           }
         }
         const f = node.canon.get(n) ?? 0;
-        return agg(callsOf(prepared).map((c, i) => (i === 0 ? blockOf(n) : plans(f)[i - 1])));
+        return agg(callsOf(prepared).map((c, i) => (i === 0 ? blockOf(n) : (isValuePart(prepared) ? plans(f)[i - 1] : undefined) ?? ladderAnswer(c))));
       };
       node.advance = () => { node.head += 1n; node.canon.set(node.head, 0); };
       node.reorg = () => { for (const h of node.canon.keys()) node.canon.set(h, node.canon.get(h) + 1); };
@@ -934,9 +991,10 @@ try {
       // the same flow without a reorg completes at that block, value 3000000 (mutant: ref/min regressions)
       const n0 = mockNode(BLOCK, plansAt);
       const a1 = decodeUsd(ph.body.request, n0.run(ph.body), h0);
-      const a2 = a1.ok && a1.body.next ? decodeUsd(a1.body.next.request, n0.run(a1.body.next), h0) : a1;
-      check('usd two stages at one hash, no reorg: complete, value 3000000, rpc.requests 2, both calls pinned at the hash',
-        a2.ok && a2.body.complete && a2.body.usdValue === '3000000' && a2.body.rpc.requests === 2 && n0.sent.every((t) => JSON.stringify(t) === pinOf(h0)));
+      let a2 = a1;
+      for (let i = 0; i < 12 && a2.ok && a2.body.complete === false; i++) a2 = decodeUsd(a2.body.next.request, n0.run(a2.body.next), h0);
+      check('usd every call at one hash, no reorg: complete, value 3000000, rpc.requests 4 (stage 1, value call, 2 ladder calls), every call pinned at the hash',
+        a2.ok && a2.body.complete && a2.body.usdValue === '3000000' && a2.body.rpc.requests === 4 && n0.sent.length === 4 && n0.sent.every((t) => JSON.stringify(t) === pinOf(h0)));
 
       // missing hash (mutant M-b: fall back to a number pin -> `next` at the block number;
       // mutant M-e: "not measured" with usdValue '0')
@@ -949,11 +1007,11 @@ try {
       check('usd stage 1 without blockHash and no discovered via: still measured (one call is one block)', par.ok && par.body.usdValue === '3000000');
       // a stage-2 request without blockHash (pinned by number) is not measured (mutant M-h: decode it as before)
       const legacy = { ...nx.request }; delete legacy.blockHash;
-      const lg = decodeUsd(legacy, agg(st2));
+      const lg = decodeUsd(legacy, answerPart(nx, st2));
       check('usd stage 2 request without blockHash: "not measured" result, never a value read at a number pin',
         lg.ok && lg.body.complete === true && lg.body.usdValue === null && lg.body.usd === 'not measured' && lg.body.vias.length === 0);
       // stage-2 blockHash malformed (mutant: drop the stage-2 hash shape check)
-      check('usd stage 2 request with a malformed blockHash: 400 bad_request', decodeUsd({ ...nx.request, blockHash: '0xzz' }, agg(st2)).code === 'bad_request');
+      check('usd stage 2 request with a malformed blockHash: 400 bad_request', decodeUsd({ ...nx.request, blockHash: '0xzz' }, answerPart(nx, st2)).code === 'bad_request');
       // request.blockHash and usd.blockHash disagree (mutant M-g: one silently wins)
       const clash = decodeUsd(ph.body.request, agg(discEntries), hashOf(BLOCK, 9));
       check('usd decode: usd.blockHash differs from request.blockHash -> 400 bad_request', !clash.ok && clash.code === 'bad_request');
@@ -991,8 +1049,14 @@ try {
     check('usd REST: prepare with usd=1 adds usd.in (Multicall3 call for the input) and request.usd = true',
       withUsd.ok && withUsd.body.usd.in.call.to === MULTICALL3 && withUsd.body.request.usd === true && withUsd.body.usd.in.request.token === base.weth);
     const tool = MCP_TOOLS.find((t) => t.name === 'decode_usd_value');
-    const viaMcp = callTool('decode_usd_value', { request: r1, result: agg(parityEntries) });
-    check('usd MCP: decode_usd_value is listed and returns the parity value', !!tool && !viaMcp.isError && viaMcp.body.usdValue === '3000000');
+    const viaMcp1 = callTool('decode_usd_value', { request: r1, result: agg(parityEntries), blockHash: H0 });
+    let viaMcp = viaMcp1, mcpCalls = 1;
+    for (; mcpCalls < 12 && !viaMcp.isError && viaMcp.body.complete === false; mcpCalls++) {
+      viaMcp = callTool('decode_usd_value', { request: viaMcp.body.next.request, result: answerPart(viaMcp.body.next) });
+    }
+    check('usd MCP: decode_usd_value is listed and returns the parity value in three calls at a block hash (the last two carry the ladder), unitPrice the marginal "1.5"',
+      !!tool && !viaMcp1.isError && viaMcp1.body.complete === false && mcpCalls === 3 && !viaMcp.isError && viaMcp.body.usdValue === '3000000'
+      && viaMcp.body.unitPrice === '1.5' && viaMcp.body.impactBps === 0 && viaMcp.body.rpc.requests === 3);
     const prepMcp = callTool('prepare_quote', { chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000', usd: true });
     const qpv = preview(oneHop([3_000_000_000n], 0n), pack(oneHop([3_000_000_000n], 0n), down));
     const dq = callTool('decode_quote', { request: prepMcp.body.request, result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [qpv, qpv.route, false] }) });
@@ -1037,13 +1101,13 @@ try {
       [true, 1.5, '0x2105', ' 8453'].every((c) => uc(c).code === 'bad_chain'));
     // Spend bound (mutant M-l: drop the overspends test in measureLeg): a leg route that spends more than the leg amount
     // is not this leg's answer, so it is "not measured", never valued as the requested amount.
-    const over = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], 2n * A, 9_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    const over = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], 2n * A, 9_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
     check('usd direct leg spending 2A for a request of A: not measured (spends more), value from the WETH via',
       over.ok && over.body.vias[0].status === 'not measured' && /spends more/.test(over.body.vias[0].reason) && over.body.usdValue === '3000000');
-    const overRef = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE + 1n, 3_000_000_000n)]));
+    const overRef = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE + 1n, 3_000_000_000n)]));
     check('usd X -> dollar leg spending refX + 1 wei: that via not measured, value from the direct via',
       overRef.ok && overRef.body.vias[1].status === 'not measured' && /spends more/.test(overRef.body.vias[1].reason) && overRef.body.usdValue === '5000000');
-    const partial = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n, [A - 1n]), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    const partial = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n, [A - 1n]), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
     check('usd partial fill (hop 0 commits A - 1 wei) is still measured', partial.ok && partial.body.vias[0].status === 'measured' && partial.body.usdValue === '3000000');
     // Stage 2 re-reads the direct route at the pinned block; it must cross the tokens stage 1 found with the same refs
     // (mutant M-m: drop the stage-2 route check; M-n: compare the tokens but not the refs).
@@ -1056,6 +1120,196 @@ try {
     check('usd stage 2 whose direct route moves another amount of X (ref + 1 wei) -> result_mismatch', !mixRef.ok && mixRef.code === 'result_mismatch');
     const goneDirect = decodeUsd(nx.request, agg([blockOf(), ...st2.slice(1, 3), fail(), ...st2.slice(4)]));
     check('usd stage 2 whose direct route reverts (stage 1 measured it) -> result_mismatch', !goneDirect.ok && goneDirect.code === 'result_mismatch');
+    // ── Marginal price (worker/usd.ts usdMarginal): test/fixtures/usd-marginal-parity.json, the same file as the SDK
+    // and Hermes plugin tests; its expected values come from an independent exact-rational oracle, not from this code.
+    // Mutant that must die on the 1M WETH case: marginal := usdValue / amountIn (the amount's own quote).
+    {
+      const { usdMarginal, viaReading, usdReferenceSizes, USD_PROBE_DIVISOR, USD_LADDER_STEP, USD_LADDER_RUNGS } = await load('worker/usd.ts');
+      const { parseUnits } = await import('viem');
+      const vec = JSON.parse(read('test/fixtures/usd-marginal-parity.json'));
+      check('usd marginal parity: the fixture constants are the API ladder',
+        vec.constants.probeDivisor === String(USD_PROBE_DIVISOR) && vec.constants.ladderStep === String(USD_LADDER_STEP) && vec.constants.ladderRungs === USD_LADDER_RUNGS);
+      const legRead = (l) => (l === undefined ? { reason: 'absent' } : l.error !== undefined ? { reason: l.error } : l.hops === 0 || l.netOut === '0' ? { reason: 'netOut is 0' } : { out: BigInt(l.netOut) });
+      const viaOf = (v) => viaReading({ path: v.path, ...(v.legs.length === 2 ? { ref: BigInt(v.legs[1].amountIn) } : {}) },
+        v.legs.map((l) => ({ tokenIn: l.tokenIn, tokenOut: l.tokenOut, amountIn: BigInt(l.amountIn) })), v.legs.map(legRead));
+      const outcome = (b) => [b.usdValue, b.reference?.chosen ?? null, b.reference?.final ?? false,
+        b.marginalUnitPrice === 'not measured' ? null : parseUnits(b.marginalUnitPrice, 18).toString(), b.marginalUsdValue, b.impactBps];
+      const expected = (c) => [c.expect.usdValue, c.expect.chosen, c.expect.final, c.expect.marginalPriceE18, c.expect.marginalUsdValue, c.expect.impactBps];
+      // Through the pure function: every case (case 10, sizes that are not the derived ones, is only expressible here).
+      for (const c of vec.cases) {
+        const r = c.readings;
+        const main = r.vias.map(viaOf);
+        const got = main.filter((v) => v.usd !== null).map((v) => v.usd);
+        const usdValue = got.length ? got.reduce((a, b) => (b < a ? b : a)) : null;
+        const m = usdMarginal({ identity: false, tokenDecimals: r.tokenDecimals, dollarDecimals: r.dollarDecimals, amountIn: BigInt(r.amountIn), usdValue,
+          rungs: r.reference.map((g) => ({ amountIn: BigInt(g.amountIn), vias: g.vias.map(viaOf) })) });
+        check(`usd marginal parity (pure): ${c.name}`, JSON.stringify(outcome({ ...m, usdValue: usdValue === null ? null : usdValue.toString() })) === JSON.stringify(expected(c)));
+      }
+      // End to end: prepare -> stage 1 at the block hash H0 -> every ladder call (sized by the API from decimals()); stage 1
+      // answered at the fixture readings by position, each ladder leg by its (tokenOut, amountIn); a via the fixture does not
+      // read answers a revert. `hash` undefined: stage 1 without a block hash (one call, the marginal fields "not measured").
+      const fx = (c, hash = H0) => {
+        const r = c.readings, T0 = r.token;
+        const find = (vs, n) => vs.find((v) => v.path.length === n);
+        const ans = (l) => (l === undefined ? fail() : l.error !== undefined ? fail() : pp([l.tokenIn, l.tokenOut], BigInt(l.amountIn), BigInt(l.netOut)));
+        const head = [blockOf(), r.tokenDecimals === null ? fail() : dec(r.tokenDecimals), dec(r.dollarDecimals)];
+        const isW = T0.toLowerCase() === base.weth.toLowerCase();
+        const mainEntries = [ans(find(r.vias, 2)?.legs[0]), ...(isW ? [] : [ans(find(r.vias, 3)?.legs[0]), find(r.vias, 3) ? ans(find(r.vias, 3).legs[1]) : pp([base.weth, base.usdc], ONE, 3_000_000_000n)])];
+        const lad = (cl) => {
+          const [, to, a] = dfd({ abi: QUOTER_ABI, data: cl.callData }).args;
+          const g = r.reference.find((x) => BigInt(x.amountIn) === a);
+          return ans(g && find(g.vias, to.toLowerCase() === base.weth.toLowerCase() ? 3 : 2)?.legs[0]);
+        };
+        const p = prepareUsd(8453, null, T0, BigInt(r.amountIn));
+        if (!p.ok) return { p };
+        const s1 = decodeUsd(p.body.request, agg([...head, ...mainEntries]), hash);
+        const nx = s1.ok && s1.body.complete === false ? s1.body.next : undefined;
+        const seen = [];
+        const s2 = runParts(s1, undefined, lad, seen);
+        return { p, s1, nx, s2, seen };
+      };
+      for (const c of vec.cases.slice(0, 9)) {
+        const { s1, s2, seen } = fx(c);
+        const decOk = c.readings.tokenDecimals !== null;
+        check(`usd marginal parity (decode, ${decOk ? 'stage 1 then the ladder calls' : 'one call: no decimals, no ladder'}): ${c.name}`,
+          !!s2 && s2.ok && s2.body.complete === true && (decOk ? s1.body.complete === false && seen.length >= 1 && s2.body.rpc.requests === 1 + seen.length : s2.body.rpc.requests === 1)
+          && s2.body.unitPrice === s2.body.marginalUnitPrice && s2.body.unitPrice !== '0' && s2.body.marginalUsd !== '0'
+          && JSON.stringify(outcome(s2.body)) === JSON.stringify(expected(c)));
+      }
+      // The ladder call of 1 WETH: the WETH via is absent (T is WETH), one leg per rung, 3 legs in one call, pinned at the hash.
+      const w1 = fx(vec.cases[0]);
+      check('usd marginal WETH at a block hash: `next` is one ladder call (header block + 1e14, 1e17, 1e18, one T -> USDC leg each) pinned at the hash and its block number',
+        !!w1.nx && JSON.stringify(w1.nx.rpcRequest.params[1]) === pinOf(H0) && w1.nx.request.blockNumber === String(BLOCK) && w1.seen.length === 1
+        && callsOf(w1.nx).length === 1 + 3 && JSON.stringify(w1.s2.body.reference.rungs.map((g) => g.amountIn)) === JSON.stringify(['100000000000000', '100000000000000000', '1000000000000000000']));
+      // Stage 1 of WETH at a block hash (no discovered via): `next` pinned at that hash and its block number.
+      const HW = `0x${'cd'.repeat(32)}`;
+      const pw = prepareUsd(8453, null, base.weth, ONE, HW);
+      const ws1 = decodeUsd(pw.body.request, agg([blockOf(), dec(18), dec(6), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+      check('usd marginal WETH at a block hash: stage 1 returns `next` (was complete), pinned at {blockHash, requireCanonical} and its block number',
+        ws1.ok && ws1.body.complete === false && JSON.stringify(ws1.body.next.rpcRequest.params[1]) === JSON.stringify({ blockHash: HW, requireCanonical: true })
+        && ws1.body.next.request.blockNumber === String(BLOCK));
+      // Ladder-only second call from another block than its pin (mutant: drop the pinned-block check for ladder-only calls)
+      check('usd marginal ladder-only second call pinned at a block: a result from another block is refused (result_mismatch)',
+        ws1.ok && decodeUsd(ws1.body.next.request, answerPart(ws1.body.next, [blockOf(BLOCK + 1n)])).code === 'result_mismatch');
+      // The ladder-only second call has no discovered via, so it needs no hash (mutant: the hash rule for every stage 2)
+      // Without a hash no ladder runs: the calls could read other blocks (mutant: the ladder at 'latest' for a hashless stage 1)
+      const w0 = fx(vec.cases[0], null);
+      check('usd marginal WETH: at a hash the ladder measures unitPrice 1644.57; without a hash one call, value measured, unitPrice "not measured" (blockHash reason)',
+        !!w1.s2 && w1.s2.ok && w1.s2.body.usdValue === '1643301971' && w1.s2.body.unitPrice === '1644.57'
+        && w0.s2.ok && w0.s2.body.complete && w0.seen.length === 0 && w0.s2.body.usdValue === '1643301971' && w0.s2.body.unitPrice === 'not measured'
+        && /blockHash/.test(w0.s2.body.reference?.reason ?? ''));
+      // Caller lies about tokenDecimals (19 for an 18-decimal token): the ladder is sized for another token.
+      // mutant: drop the decoder's tokenDecimals == decimals() check (the size check then answers with another reason)
+      const lie = { ...w1.nx.request, tokenDecimals: 19 };
+      const lieCalls = usdReferenceSizes(19, ONE).map((s) => pp([base.weth, base.usdc], s, (s * 1_644_570_000n) / ONE));
+      const lied = decodeUsd(lie, agg([blockOf(), ...lieCalls])); // the ladder call sized for 19 decimals; decimals() re-read from prior[0]
+      check('usd marginal: request tokenDecimals 19 for an 18-decimal token -> marginal fields "not measured" with the tokenDecimals reason, usdValue still measured',
+        lied.ok && lied.body.usdValue === '1643301971' && lied.body.unitPrice === 'not measured' && lied.body.marginalUsdValue === null && lied.body.impactBps === null
+        && /tokenDecimals is not the decimals\(\) read in this call/.test(lied.body.reference?.reason ?? ''));
+      // ── The ladder runs in the LAST calls, each call under the gas budget. EIP-7825 caps a transaction at
+      // 2^24 = 16,777,216 gas; with 10% headroom the budget is 15,099,494. G = 2,954,370 is the largest marginal
+      // gas of one previewPlan leg measured on Base (17 tokens, block 64498121, AERO at 1e21): 5 legs per call.
+      // The numbers are literal here so the oracle is not usd.ts. (mutant: any constant changed)
+      const U = await load('worker/usd.ts');
+      check('usd gas: budget 15099494, G 2954370, 5 previewPlan legs per call',
+        U.USD_CALL_GAS_BUDGET === 15_099_494 && U.USD_PREVIEW_GAS === 2_954_370 && U.USD_LEGS_PER_CALL === 5);
+      const PP_SEL = efd({ abi: QUOTER_ABI, functionName: 'previewPlan', args: [T, T, 1n] }).slice(0, 10);
+      const legsIn = (nx) => callsOf(nx).filter((c) => c.callData.startsWith(PP_SEL)).length;
+      const pinH0 = JSON.stringify({ blockHash: H0, requireCanonical: true });
+      const big = 10n ** 24n; // four distinct rungs: 1e14, 1e17, 1e20, 1e23
+      const seqOf = (token, entries, st2, lad) => {
+        const seen = []; const p = prepareUsd(8453, null, token, big);
+        return { p, seen, out: runParts(decodeUsd(p.body.request, agg(entries), H0), st2, lad, seen) };
+      };
+      const sA = seqOf(T, [blockOf(), dec(18), dec(6), pp([T, base.usdc], big, 1_400_000n * 10n ** 6n), pp([T, base.weth], big, 5n * 10n ** 20n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]);
+      const sW = seqOf(base.weth, [blockOf(), dec(18), dec(6), pp([base.weth, base.usdc], big, 2_000_000_000n * 10n ** 6n)]);
+      const many6 = [T, ...Array.from({ length: 9 }, (_, i) => X(i)), base.usdc];
+      const e6 = [blockOf(), dec(18), dec(6), pp(many6, big, 1_000_000n * 10n ** 6n), pp([T, base.weth], big, 5n * 10n ** 20n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)];
+      const st6 = [...e6, ...Array.from({ length: 6 }, (_, i) => [pp([T, X(i)], big, big), pp([X(i), base.usdc], big, 2_000_000n * 10n ** 6n)]).flat()];
+      const s6 = seqOf(T, e6, st6);
+      const shape = (s) => s.seen.map((nx) => `${isValuePart(nx) ? 'v' : 'l'}${legsIn(nx)}`).join(',');
+      // mutant: legs per call not derived (all rungs in one call, as the single second call before); mutant: packed by count, not by legs
+      check('usd gas: sequences are value calls then ladder calls, 5 legs at most each: T [l4,l4], WETH [l4], 6 discovered [v5,v4,v4,v2,l4,l4]',
+        shape(sA) === 'l4,l4' && shape(sW) === 'l4' && shape(s6) === 'v5,v4,v4,v2,l4,l4'
+        && [...sA.seen, ...sW.seen, ...s6.seen, sA.p.body, s6.p.body].every((nx) => legsIn(nx) * 2_954_370 <= 15_099_494));
+      check('usd sequences complete: value measured, rpc.requests = calls made (3, 2, 7), unitPrice measured',
+        [[sA, 3], [sW, 2], [s6, 7]].every(([s, n]) => s.out.ok && s.out.body.complete && s.out.body.rpc.requests === n && s.seen.length === n - 1
+          && s.out.body.usdValue !== null && s.out.body.unitPrice !== 'not measured')
+        && s6.out.body.vias.length === 8 && s6.out.body.vias.every((v) => v.status === 'measured'));
+      // mutant: a later call at 'latest' (unpinned) instead of the stage-1 block hash
+      check('usd every later call is pinned at the stage-1 block hash (requireCanonical), stage = index, prior = every earlier result',
+        [...sA.seen, ...sW.seen, ...s6.seen].every((nx, i) => JSON.stringify(nx.rpcRequest.params[1]) === pinH0 && nx.request.blockHash === H0
+          && nx.request.prior.length === nx.request.stage - 1 && nx.request.prior.every((h) => /^0x[0-9a-f]*$/i.test(h))));
+      const lastA = sA.seen[1];
+      const ansA = answerPart(lastA);
+      const okA = decodeUsd(lastA.request, ansA);
+      const priorBlock = { ...lastA.request, prior: [lastA.request.prior[0], answerPart(sA.seen[0], [blockOf(BLOCK + 1n)])] };
+      const priorStage1 = { ...lastA.request, prior: [agg([blockOf(BLOCK + 1n), ...dfr({ abi: MC, functionName: 'aggregate3', data: lastA.request.prior[0] }).slice(1)]), lastA.request.prior[1]] };
+      // mutant: the block check skipped on prior results
+      check('usd a prior result from another block (ladder part or stage 1) is refused (result_mismatch)',
+        okA.ok && decodeUsd(priorBlock, ansA).code === 'result_mismatch' && decodeUsd(priorStage1, ansA).code === 'result_mismatch');
+      // mutant: prior count not checked; mutant: stage beyond the derived plan accepted
+      check('usd prior count must be stage - 1, stage within the derived plan, prior entries 0x hex -> bad_request',
+        decodeUsd({ ...lastA.request, prior: lastA.request.prior.slice(1) }, ansA).code === 'bad_request'
+        && decodeUsd({ ...lastA.request, stage: 4, prior: [...lastA.request.prior, ansA] }, ansA).code === 'bad_request'
+        && decodeUsd({ ...lastA.request, prior: [lastA.request.prior[0], 'zz'] }, ansA).code === 'bad_request'
+        && decodeUsd({ ...lastA.request, prior: 'x' }, ansA).code === 'bad_request');
+      // A prior with the wrong number of entries is refused, never read at a shifted index
+      check('usd a prior result with a missing entry is refused (result_mismatch)',
+        decodeUsd({ ...lastA.request, prior: [lastA.request.prior[0], agg(dfr({ abi: MC, functionName: 'aggregate3', data: lastA.request.prior[1] }).slice(0, 4))] }, ansA).code === 'result_mismatch');
+      // Body size: the largest sequence (8 vias, 4 rungs) with 4-hop routes on every leg fits the 512 KiB body limit.
+      const hop4 = (ti, to, a, out) => pp([ti, X(20), X(21), X(22), to], a, out);
+      const st6w = [...e6.slice(0, 4), hop4(T, base.weth, big, 5n * 10n ** 20n), hop4(base.weth, base.usdc, ONE, 3_000_000_000n),
+        ...Array.from({ length: 6 }, (_, i) => [hop4(T, X(i), big, big), hop4(X(i), base.usdc, big, 2_000_000n * 10n ** 6n)]).flat()];
+      const lad4 = (c) => { const [ti, to, a] = dfd({ abi: QUOTER_ABI, data: c.callData }).args; return hop4(ti, to, a, 10n ** 6n); };
+      const sBig = seqOf(T, e6, st6w, lad4);
+      const lastBig = sBig.seen[sBig.seen.length - 1];
+      const bodyBytes = lastBig ? Buffer.byteLength(JSON.stringify({ usd: { request: lastBig.request, result: answerPart(lastBig, undefined, lad4) } })) : Infinity;
+      check(`usd body: the last call of the largest sequence (8 vias + 4 rungs, 4-hop routes) is ${bodyBytes} bytes, under 512 KiB`,
+        sBig.out.ok && sBig.out.body.complete && bodyBytes < 512 * 1024);
+      // Request shape: tokenDecimals out of range, missing, or null with no discovered via (mutants: drop each guard)
+      const bad2 = [{ ...w1.nx.request, tokenDecimals: 78 }, { ...w1.nx.request, tokenDecimals: 1.5 }, { ...w1.nx.request, tokenDecimals: '18' },
+        (({ tokenDecimals, ...rest }) => rest)(w1.nx.request), { ...w1.nx.request, tokenDecimals: null }];
+      check('usd marginal: stage 2 tokenDecimals 78, 1.5, "18", missing, or null with no discovered via -> bad_request',
+        bad2.every((q) => decodeUsd(q, agg([])).code === 'bad_request'));
+      // Stage 2 cannot drop below the default vias; the request is otherwise a valid ladder call (mutant: r.vias.length < base.length accepted)
+      const fewer = decodeUsd({ ...par1h.body.next.request, vias: [par1h.body.next.request.vias[0]] }, agg([]));
+      check('usd marginal: stage 2 with fewer vias than the defaults -> bad_request naming the vias', fewer.code === 'bad_request' && /usd\.request\.vias: 2-8 entries/.test(fewer.message));
+      // The dollar token has no second call; the request carries block, hash and prior, so only that guard answers
+      // (mutant: drop the identity test of stage 2 -> the stage bound refuses it with another reason; the reason is pinned)
+      const idS2 = decodeUsd({ ...prepareUsd(8453, null, base.usdc, 1n).body.request, stage: 2, tokenDecimals: 6, blockNumber: String(BLOCK), blockHash: H0,
+        prior: [agg([blockOf(), dec(6)])] }, agg([]));
+      check('usd marginal: a stage-2 request for the dollar token -> bad_request, the dollar token has no second call',
+        idS2.code === 'bad_request' && /the dollar token has no second call/.test(idS2.message));
+      // Identity: price 1, marginal value = amount, impact 0, no reference; one call.
+      const pU2 = prepareUsd(8453, null, base.usdc, 10_000_000n);
+      const id2 = decodeUsd(pU2.body.request, agg([blockOf(), dec(6)]));
+      check('usd marginal identity (T = USDC): unitPrice "1", marginalUsd "10", impactBps 0, reference null, complete in one call',
+        id2.ok && id2.body.complete && id2.body.unitPrice === '1' && id2.body.marginalUsdValue === '10000000' && id2.body.marginalUsd === '10' && id2.body.impactBps === 0 && id2.body.reference === null);
+      // Token decimals unreadable: one call, value measured, marginal not measured with the decimals reason
+      const nd = fx(vec.cases[8]);
+      check('usd marginal: decimals() fails -> complete in one call, reference reason names decimals()',
+        nd.s2.ok && nd.s2.body.reference?.reason === "the token's decimals() failed: no reference size" && nd.s2.body.reference.rungs.length === 0);
+      // A rung worth exactly USD_LADDER_STEP base units is final (mutant: >= STEP -> > STEP picks the next rung)
+      const dv = (size, out) => viaReading({ path: [T, base.usdc] }, [{ tokenIn: T, tokenOut: base.usdc, amountIn: size }], [{ out }]);
+      const atStep = usdMarginal({ identity: false, tokenDecimals: 18, dollarDecimals: 6, amountIn: ONE, usdValue: 9_000_000n,
+        rungs: [{ amountIn: 10n ** 14n, vias: [dv(10n ** 14n, 1_000n)] }, { amountIn: 10n ** 17n, vias: [dv(10n ** 17n, 1_200_000n)] }, { amountIn: ONE, vias: [dv(ONE, 11_000_000n)] }] });
+      check('usd marginal: a rung of exactly 1000 base units (USD_LADDER_STEP) is final: chosen 0, unit "10", impactBps 1000',
+        atStep.reference.chosen === 0 && atStep.reference.final === true && atStep.marginalUnitPrice === '10' && atStep.impactBps === 1000);
+      // A rung's WETH via reuses the main WETH -> USDC leg (1 WETH), not the main T -> WETH leg (mutant: measured[2] -> measured[1])
+      const onlyWeth = decodeUsd2(r1, agg(parityEntries), undefined, (c) => (dfd({ abi: QUOTER_ABI, data: c.callData }).args[1].toLowerCase() === base.usdc.toLowerCase() ? fail() : ladderAnswer(c)));
+      check('usd marginal: ladder with every T -> USDC rung leg reverting prices through WETH with the main 1 WETH -> USDC reading: unit "1.5", rung vias[1] measured',
+        onlyWeth.ok && onlyWeth.body.unitPrice === '1.5' && onlyWeth.body.reference.rungs[1].vias[0].status === 'not measured' && onlyWeth.body.reference.rungs[1].vias[1].status === 'measured');
+      // Ranges of the ladder: decimals 0, 4, 6, 18; amount below, at and above the probe (+-1); 1 base unit.
+      const J = (x) => JSON.stringify(x, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+      check('usdReferenceSizes: 18 decimals 1 WETH / 1M WETH', J(usdReferenceSizes(18, ONE)) === J([10n ** 14n, 10n ** 17n, ONE]) && J(usdReferenceSizes(18, 10n ** 24n)) === J([10n ** 14n, 10n ** 17n, 10n ** 20n, 10n ** 23n]));
+      check('usdReferenceSizes: probe - 1, probe, probe + 1', J([usdReferenceSizes(18, 10n ** 14n - 1n), usdReferenceSizes(18, 10n ** 14n), usdReferenceSizes(18, 10n ** 14n + 1n)])
+        === J([[10n ** 14n - 1n], [10n ** 14n], [10n ** 14n, 10n ** 14n + 1n]]));
+      check('usdReferenceSizes: 1 base unit is its own reference; 6, 0 and 4 decimals',
+        J(usdReferenceSizes(18, 1n)) === J([1n]) && J(usdReferenceSizes(6, 10n ** 12n)) === J([100n, 100_000n, 100_000_000n, 100_000_000_000n])
+        && J(usdReferenceSizes(0, 10n ** 9n)) === J([100n, 100_000n]) && J(usdReferenceSizes(4, 10n ** 12n)) === J([1n, 1000n, 1_000_000n, 1_000_000_000n]));
+      check('usdReferenceSizes: decimals 256 or not an integer -> no size', usdReferenceSizes(256, ONE).length === 0 && usdReferenceSizes(1.5, ONE).length === 0);
+    }
     // OpenAPI (mutants M-o: drop required on usd; M-p: 200 declares the quote schema only)
     const { OPENAPI } = await load('worker/openapi.ts');
     const dec0 = OPENAPI.paths['/api/quote/decode'].post;

@@ -123,16 +123,18 @@ const QUOTE_SCHEMA = {
   required: ['ok', 'mode', 'chainId', 'tokenIn', 'tokenOut', 'amountIn', 'amountOut', 'route'],
 } as const;
 
-/** POST /api/quote/decode with `usd` alone: the USD value (complete) or the second call to run (`next`). */
+/** POST /api/quote/decode with `usd` alone: the USD value (complete) or the next call to run (`next`). */
 const USD_SCHEMA = {
   type: 'object',
   description: 'A USD value decoded from YOUR node\'s aggregate3 answer: complete (usdValue, or "not measured" with a reason, never 0) '
-    + 'or, when the route crosses other tokens, complete false with `next`, the second call pinned at the first call\'s block hash.',
+    + 'or complete false with `next`: the next call (every via again when the route discovers more, then the reference ladder of the marginal price; '
+    + 'at most 7 calls, at most 5 previewPlan legs each), pinned at the first call\'s block hash, with the earlier results in request.prior. '
+    + 'Without a block hash no later call runs (unitPrice "not measured", except the dollar token: 1).',
   properties: {
     ok: { type: 'boolean', enum: [true] },
     mode: { type: 'string', enum: ['usd'] },
     complete: { type: 'boolean' },
-    next: { type: 'object', description: 'complete false only: the prepared second call (stage 2), decoded the same way' },
+    next: { type: 'object', description: 'complete false only: the prepared next call (stage 2 and up), decoded the same way' },
     chainId: { type: 'integer' },
     version: { type: 'string' },
     label: { type: 'string', description: 'USD (via USDC) | USD (via USDG)' },
@@ -144,11 +146,21 @@ const USD_SCHEMA = {
     blockNumber: { type: 'string' },
     usdValue: { type: ['string', 'null'], description: 'minimum over measured vias, in dollar-token units; null when none is measured' },
     usd: { type: 'string', description: 'usdValue in dollars, or "not measured"' },
-    unitPrice: { type: 'string', description: 'dollars per whole token, or "not measured"' },
+    unitPrice: { type: 'string', description: 'dollars per whole token at the reference size (the marginal price, = marginalUnitPrice), or "not measured" '
+      + '(also when decoded without a block hash, except for the dollar token: the reference ladder runs only in calls pinned at it); not usdValue / amountIn, which falls with the size of the amount' },
+    marginalUnitPrice: { type: 'string', description: 'dollars per whole token at the reference size, 18 decimals, or "not measured"' },
+    marginalUsdValue: { type: ['string', 'null'], description: 'amountIn at the marginal price, in dollar-token units (rounded down); null when not measured' },
+    marginalUsd: { type: 'string', description: 'marginalUsdValue in dollars, or "not measured"' },
+    impactBps: { type: ['integer', 'null'], description: 'price impact of the amount: 1 - usdValue / (amountIn * referenceUsd / referenceSize), in basis points, signed, truncated toward zero; '
+      + 'the denominator is the unrounded value of amountIn at the marginal price (marginalUsdValue is that value rounded down), with referenceSize and '
+      + 'referenceUsd the amountIn and usdValue of the chosen rung of reference (amountIn itself for the dollar token); '
+      + 'both readings carry the same fee; null when either side is not measured' },
+    reference: { type: ['object', 'null'], description: 'the reference ladder (rungs: amountIn, usdValue = min over its vias, vias), chosen rung, final, '
+      + 'and reason when no marginal price; null for the dollar token itself' },
     vias: { type: 'array', items: { type: 'object' } },
     spread: { type: ['object', 'null'] },
     reason: { type: 'string', description: 'why the value is "not measured" when no via could be measured at a block hash' },
-    rpc: { type: 'object', properties: { requests: { type: 'integer', enum: [1, 2] } } },
+    rpc: { type: 'object', properties: { requests: { type: 'integer', minimum: 1, maximum: 7 } } },
     basis: { type: 'string' },
   },
   required: ['ok', 'mode', 'complete'],
@@ -246,12 +258,12 @@ const QUOTE_PARAMS = [
   },
   {
     name: 'usd', in: 'query', required: false,
-    description: 'usd=1 adds `usd.in`: one Multicall3 eth_call (block, decimals, Quoter previewPlan netOuts) that values amountIn in "USD (via USDC)" (USDG on Robinhood Chain); the dollar token counts as 1 USD, no oracle. Send its answer to /api/quote/decode as `usd: { request, result }`; the decoded quote then carries `usdOut`, the same call for amountOut. When the route crosses other tokens, decode returns `next`, a second eth_call pinned at the block hash of the first (EIP-1898, requireCanonical): that needs the hash (blockHash here, or usd.blockHash on decode); without it the value is "not measured", never a call pinned by number.',
+    description: 'usd=1 adds `usd.in`: one Multicall3 eth_call (block, decimals, Quoter previewPlan netOuts) that values amountIn in "USD (via USDC)" (USDG on Robinhood Chain); the dollar token counts as 1 USD, no oracle. Send its answer to /api/quote/decode as `usd: { request, result }`; the decoded quote then carries `usdOut`, the same call for amountOut. Decode returns `next`, the next eth_call (discovered vias, then the reference ladder of the marginal unitPrice), each pinned at the block hash of the first (EIP-1898, requireCanonical): that needs the hash (blockHash here, or usd.blockHash on decode); without it a route that crosses other tokens is "not measured" and any other value has unitPrice "not measured", never a call pinned by number.',
     schema: { type: 'string', enum: ['1', '0', 'true', 'false'] },
   },
   {
     name: 'blockHash', in: 'query', required: false,
-    description: 'with usd=1: the hash of the block to run `usd.in` at (read it with eth_getBlockByNumber); the call is pinned at { blockHash, requireCanonical: true } and the hash travels in usd.in.request, so a second call is pinned at the same block. A malformed hash is 400 bad_request',
+    description: 'with usd=1: the hash of the block to run `usd.in` at (read it with eth_getBlockByNumber); the call is pinned at { blockHash, requireCanonical: true } and the hash travels in usd.in.request, so every later call is pinned at the same block. A malformed hash is 400 bad_request',
     schema: { type: 'string', pattern: '^0x[0-9a-fA-F]{64}$' },
   },
 ] as const;

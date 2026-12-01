@@ -48,10 +48,17 @@ such as `2.0.0`); without it, each chain uses its newest deployed version.
   route crosses) that values the amount in "USD (via USDC)" (USDG on Robinhood Chain).
   The dollar token counts as 1 USD; no oracle or third-party price. The value is the
   minimum over the measured paths; a path that cannot be measured says `not measured`,
-  never 0 (`worker/usd.ts`). When the route crosses other tokens, decode returns a
-  second call pinned at the block hash of the first (EIP-1898, `requireCanonical`);
-  pass that hash as `blockHash` on prepare or `usd.blockHash` on decode, or the value
-  is `not measured` (never a call pinned by number).
+  never 0 (`worker/usd.ts`). `unitPrice` is the marginal price, read on a reference
+  ladder (not `usdValue / amountIn`), with `marginalUsdValue` and `impactBps`. Decode
+  returns the next call until the value is complete (at most 7 calls, each holding
+  at most 5 `previewPlan` legs so it stays under the per-call gas cap): the vias the
+  route discovers, then the ladder. Every later call is pinned at the block hash of
+  the first (EIP-1898, `requireCanonical`) and carries the earlier results in
+  `request.prior`; pass that hash as `blockHash` on prepare or `usd.blockHash` on
+  decode. Without it the value of a route that crosses other tokens is
+  `not measured`, and any other value comes from the first call alone with
+  `unitPrice` `not measured` (never a call pinned by number), except for the
+  dollar token itself, whose `unitPrice` is `1` without a hash.
 - **Token finder.** `GET /api/token/find?chain=base&query=PEPE` returns only the
   addresses two third-party indexes (CoinGecko, Dexscreener) propose for a name or
   ticker, each with the index that proposed it, labelled `unverified proposals`. It
