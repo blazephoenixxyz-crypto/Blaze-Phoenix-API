@@ -118,15 +118,16 @@ export const MCP_TOOLS = [
       + 'netOut after the 0.28% fee, including price impact. Each via (direct, via WETH, via the tokens the direct route crosses; '
       + 'at most 8) is listed; the value is the minimum over measured vias, with the spread when two or more are measured. A via '
       + 'that reverts, finds no route or nets 0 is "not measured"; with none measured the value is "not measured", never 0. Unless '
-      + 'the token is the dollar token or its decimals() fails, the first answer is `next`: a second eth_call that re-reads every via '
-      + 'with the reference ladder of the marginal price; run it and decode that one. unitPrice is the marginal price (USD per whole '
+      + 'the token is the dollar token or its decimals() fails, an answer at a block hash is `next`: the next eth_call (the vias the '
+      + 'direct route discovers, then the reference ladder of the marginal price; at most 7 calls in all, at most 5 previewPlan legs '
+      + 'each); run it and decode that one until complete. unitPrice is the marginal price (USD per whole '
       + 'token at the reference size, = marginalUnitPrice), not usdValue / amountIn; marginalUsdValue is amountIn at that price and '
-      + 'impactBps the price impact of the amount (signed). When the route crosses other tokens, `next` is pinned at the block hash of '
-      + 'the first call (EIP-1898, requireCanonical). That needs blockHash, the hash of the block the first call ran at (read the '
+      + 'impactBps the price impact of the amount (signed). Every `next` is pinned at the block hash of the first call (EIP-1898, '
+      + 'requireCanonical) and carries the earlier results in request.prior. That needs blockHash, the hash of the block the first call ran at (read the '
       + 'header with eth_getBlockByNumber and pin the call there, or pass blockHash to prepare_quote, which pins usd.in only). usdOut of '
       + 'decode_quote is prepared at latest: replace latest with {blockHash, requireCanonical: true} of a header you read, run it, and '
-      + 'pass that hash here as blockHash. Without a hash the value is '
-      + '"not measured", never a call pinned by number. If your node answers an error for the hash, start again. Pure computation.',
+      + 'pass that hash here as blockHash. Without a hash a route that crosses other tokens is "not measured", any other value comes '
+      + 'from the first call with unitPrice "not measured", never a call pinned by number. If your node answers an error for the hash, start again. Pure computation.',
     inputSchema: {
       type: 'object',
       required: ['request', 'result'],
