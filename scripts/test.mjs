@@ -402,6 +402,14 @@ try {
       [{ amountIn: big }, { amountIn: 1.5 }, { amountIn: -1 }, { userMinOut: big }, { userMinOut: 0.5 }].every((e) => { const r = item(e); return !r.ok && r.code === 'bad_item'; }));
     check('input: batch amountIn as a safe integer number or a decimal string, numeric chain -> accepted',
       item({ amountIn: 1000000 }).ok && item({ amountIn: '1000000000000000001' }).ok && item({ chain: 8453, userMinOut: 0 }).ok);
+    // The `amount` alias (read by parseQuoteParams when amountIn is absent) gets the same guard.
+    const alias = (v) => parseBatchBody({ requests: [{ ...base3, amount: v }] });
+    const aliasAmt = (v) => { const r = alias(v); if (!r.ok) return r.code; const p = parseQuoteParams(r.items[0]); return p.ok ? p.params.amountIn : p.code; };
+    // mutant: drop `k === 'amount'` from the parseBatchBody guard -> 1000000000000000001 is quoted as 10^18
+    check('input: batch amount (alias of amountIn) as an unsafe, fractional or negative number -> 400 bad_item',
+      [big, 1.5, -1].every((v) => { const r = alias(v); return !r.ok && r.status === 400 && r.code === 'bad_item'; }));
+    check('input: batch amount as a safe integer number or a decimal string -> quoted at that exact amount; "-1" -> bad_amount',
+      aliasAmt(1000000) === 1000000n && aliasAmt('1000000000000000001') === 1000000000000000001n && aliasAmt('-1') === 'bad_amount');
     // mutant: drop the safe-integer check in the MCP prepare_quote -> a rounded amount is quoted
     check('input: MCP prepare_quote amountIn/userMinOut as an unsafe number -> error',
       mcpTool('prepare_quote', { ...base3, amountIn: big }).isError && mcpTool('prepare_quote', { ...base3, amountIn: '1000000', userMinOut: big }).isError);
