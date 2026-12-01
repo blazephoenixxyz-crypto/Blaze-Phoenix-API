@@ -117,9 +117,12 @@ export const MCP_TOOLS = [
       + 'decode_quote): the amount in USD (via USDC; USDG on Robinhood Chain; the dollar token counts as 1 USD), measured as Quoter '
       + 'netOut after the 0.28% fee, including price impact. Each via (direct, via WETH, via the tokens the direct route crosses; '
       + 'at most 8) is listed; the value is the minimum over measured vias, with the spread when two or more are measured. A via '
-      + 'that reverts, finds no route or nets 0 is "not measured"; with none measured the value is "not measured", never 0. When '
-      + 'the route crosses other tokens, the answer is `next`: a second eth_call pinned at the block hash of the first (EIP-1898, '
-      + 'requireCanonical); run it and decode that one. That needs blockHash, the hash of the block the first call ran at (read the '
+      + 'that reverts, finds no route or nets 0 is "not measured"; with none measured the value is "not measured", never 0. Unless '
+      + 'the token is the dollar token or its decimals() fails, the first answer is `next`: a second eth_call that re-reads every via '
+      + 'with the reference ladder of the marginal price; run it and decode that one. unitPrice is the marginal price (USD per whole '
+      + 'token at the reference size, = marginalUnitPrice), not usdValue / amountIn; marginalUsdValue is amountIn at that price and '
+      + 'impactBps the price impact of the amount (signed). When the route crosses other tokens, `next` is pinned at the block hash of '
+      + 'the first call (EIP-1898, requireCanonical). That needs blockHash, the hash of the block the first call ran at (read the '
       + 'header with eth_getBlockByNumber and pin the call there, or pass blockHash to prepare_quote, which pins usd.in only). usdOut of '
       + 'decode_quote is prepared at latest: replace latest with {blockHash, requireCanonical: true} of a header you read, run it, and '
       + 'pass that hash here as blockHash. Without a hash the value is '
@@ -136,7 +139,8 @@ export const MCP_TOOLS = [
     outputSchema: outSchema({
       mode: { const: 'usd' }, complete: B, next: O, chainId: I, version: S, label: S, dollarToken: S,
       dollarDecimals: { type: ['integer', 'null'] }, token: S, amountIn: S, tokenDecimals: { type: ['integer', 'null'] },
-      blockNumber: S, usdValue: { type: ['string', 'null'] }, usd: S, unitPrice: S, vias: { type: 'array' },
+      blockNumber: S, usdValue: { type: ['string', 'null'] }, usd: S, unitPrice: S, marginalUnitPrice: S,
+      marginalUsdValue: { type: ['string', 'null'] }, marginalUsd: S, impactBps: { type: ['integer', 'null'] }, reference: { type: ['object', 'null'] }, vias: { type: 'array' },
       spread: { type: ['object', 'null'] }, reason: S, rpc: O, basis: S, ...ERR,
     }),
     annotations: { title: 'Decode a USD value', readOnlyHint: true, idempotentHint: true, openWorldHint: false },

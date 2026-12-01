@@ -6,11 +6,14 @@
 //              one Quoter previewPlan per leg of every via; the block number is
 //              ArbSys.arbBlockNumber on Arbitrum and Robinhood Chain, whose
 //              block.number is the L1 block)
-//    decode  → either the value, or a second aggregate3 pinned at the block HASH
-//              of the first one (EIP-1898, requireCanonical) when the direct route
-//              discovers more vias. A pin by number would read whatever block holds
-//              that height after a reorg; a hash is one block or an error. Without
-//              the hash the second call is not prepared: the value is "not measured"
+//    decode  → either the value, or a second aggregate3 that re-reads every via
+//              and the reference ladder (the marginal price) in one block. When the
+//              direct route discovers more vias, that call is pinned at the block
+//              HASH of the first one (EIP-1898, requireCanonical): a pin by number
+//              would read whatever block holds that height after a reorg; a hash is
+//              one block or an error. Without the hash those vias are not prepared:
+//              the value is "not measured". With no discovered via, the second call
+//              depends on the first only through tokenDecimals, which it re-reads.
 //
 //  The dollar token D is CHAINS[chain].usdc (USDC; USDG on Robinhood Chain) and
 //  is treated as 1 USD: the value is "USD (via USDC)", not a dollar price.
@@ -21,6 +24,11 @@
 //  impact at refX, not at outX. The value is the MINIMUM over measured vias.
 //  A via that reverts, finds no route or nets 0 is "not measured"; when no via
 //  is measured the value is "not measured", never 0. Pure: no fetch, no state.
+//
+//  The unit price is the MARGINAL price: the value of a reference size (the
+//  ladder of usdReferenceSizes, the same numbers as the SDK) per whole token,
+//  not usdValue / A, which falls with the size of A. impactBps compares the
+//  value of A with A at the marginal price; both readings carry the same fee.
 // =============================================================================
 
 import { decodeErrorResult, decodeFunctionResult, encodeFunctionData, formatUnits, getAddress, parseAbi, type Hex } from 'viem';
@@ -54,6 +62,30 @@ const arbBlock = (chainId: number) => ARBSYS_BLOCK_CHAINS.includes(chainId);
 export const USD_BASIS = 'Each via is the netOut the Quoter reports for A in one block: after the 0.28% fee, including price impact; '
   + 'an X -> dollar leg is priced at refX and scaled linearly. The value is the minimum over measured vias; the dollar token counts as 1 USD.';
 
+/** The marginal (unit) price ladder, the same numbers as the SDK: the probe is 1/USD_PROBE_DIVISOR of one
+ *  whole token, each rung multiplies it by USD_LADDER_STEP, and a rung is final when it reads at least
+ *  USD_LADDER_STEP dollar base units (its rounding is then at most 1/USD_LADDER_STEP of the value). */
+export const USD_PROBE_DIVISOR = 10_000n;
+export const USD_LADDER_STEP = 1_000n;
+export const USD_LADDER_RUNGS = 4;
+
+/** The reference sizes for `amountIn` of a token with `tokenDecimals`: 10^dec · STEP^r / PROBE_DIVISOR for
+ *  r = 0..RUNGS−1 (multiplied before dividing), each capped at amountIn; sizes that round to 0 are skipped,
+ *  duplicates after the cap dropped. Pure. */
+export function usdReferenceSizes(tokenDecimals: number, amountIn: bigint): bigint[] {
+  if (!Number.isInteger(tokenDecimals) || tokenDecimals < 0 || tokenDecimals > 255) return [];
+  const out: bigint[] = [];
+  for (let r = 0; r < USD_LADDER_RUNGS; r++) {
+    const raw = (10n ** BigInt(tokenDecimals) * USD_LADDER_STEP ** BigInt(r)) / USD_PROBE_DIVISOR;
+    if (raw <= 0n) continue;
+    const size = raw < amountIn ? raw : amountIn;
+    if (out.length > 0 && out[out.length - 1] === size) break;
+    out.push(size);
+    if (size === amountIn) break;
+  }
+  return out;
+}
+
 type Via = { path: Address[]; ref?: bigint };
 type LegSpec = { tokenIn: Address; tokenOut: Address; amountIn: bigint };
 type Fail = { ok: false; status: number; code: string; message: string };
@@ -83,7 +115,15 @@ function legsOf(v: Via, amountIn: bigint): LegSpec[] {
   ];
 }
 
-function aggregateCall(chainId: SupportedChainId, quoter: Address, token: Address, amountIn: bigint, vias: Via[]): Hex {
+/** The legs one reference rung reads at `size`: T -> D, and T -> WETH unless T is WETH. The WETH -> D leg
+ *  of a rung's WETH via is the main WETH via's second leg (1 WETH, same block), read once. */
+function ladderLegs(chainId: SupportedChainId, token: Address, sizes: bigint[]): LegSpec[] {
+  const { usdc: d, weth } = CHAINS[chainId];
+  return sizes.flatMap((size) => [{ tokenIn: token, tokenOut: d, amountIn: size },
+    ...(same(token, weth) ? [] : [{ tokenIn: token, tokenOut: weth, amountIn: size }])]);
+}
+
+function aggregateCall(chainId: SupportedChainId, quoter: Address, token: Address, amountIn: bigint, vias: Via[], ladder: LegSpec[]): Hex {
   const d = CHAINS[chainId].usdc;
   const decimals = (target: Address) => ({ target, allowFailure: true, callData: encodeFunctionData({ abi: ERC20_ABI, functionName: 'decimals' }) });
   const calls = [
@@ -93,7 +133,7 @@ function aggregateCall(chainId: SupportedChainId, quoter: Address, token: Addres
       : { target: MULTICALL3, allowFailure: true, callData: encodeFunctionData({ abi: MC3_ABI, functionName: 'getBlockNumber' }) },
     // T == D (identity): block + decimals(D) only, no Quoter call; the amount is already in the dollar token.
     ...(same(token, d) ? [decimals(d)] : [decimals(token), decimals(d)]),
-    ...vias.flatMap((v) => legsOf(v, amountIn)).map((l) => ({
+    ...[...vias.flatMap((v) => legsOf(v, amountIn)), ...ladder].map((l) => ({
       target: quoter, allowFailure: true,
       callData: encodeFunctionData({ abi: QUOTER_ABI, functionName: 'previewPlan', args: [l.tokenIn, l.tokenOut, l.amountIn] }),
     })),
@@ -104,8 +144,9 @@ function aggregateCall(chainId: SupportedChainId, quoter: Address, token: Addres
 const viaJson = (v: Via) => ({ path: v.path, ...(v.ref !== undefined ? { ref: v.ref.toString() } : {}) });
 
 function preparedBody(chainId: SupportedChainId, version: string, quoter: Address, token: Address, amountIn: bigint,
-  vias: Via[], stage: 1 | 2, blockHash?: Hex, blockNumber?: bigint) {
-  const call = { to: MULTICALL3, data: aggregateCall(chainId, quoter, token, amountIn, vias) };
+  vias: Via[], stage: 1 | 2, blockHash?: Hex, blockNumber?: bigint, tokenDecimals?: number | null) {
+  const sizes = stage === 2 && tokenDecimals != null ? usdReferenceSizes(tokenDecimals, amountIn) : [];
+  const call = { to: MULTICALL3, data: aggregateCall(chainId, quoter, token, amountIn, vias, ladderLegs(chainId, token, sizes)) };
   const rpcRequest = { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [call, blockHash !== undefined ? pinAt(blockHash) : 'latest'] };
   return {
     ok: true,
@@ -116,6 +157,7 @@ function preparedBody(chainId: SupportedChainId, version: string, quoter: Addres
     rpcRequest,
     request: {
       kind: 'usd', stage, chainId, version, token, amountIn: amountIn.toString(), vias: vias.map(viaJson),
+      ...(stage === 2 ? { tokenDecimals: tokenDecimals ?? null } : {}),
       ...(blockNumber !== undefined ? { blockNumber: blockNumber.toString() } : {}),
       ...(blockHash !== undefined ? { blockHash } : {}),
     },
@@ -125,11 +167,15 @@ function preparedBody(chainId: SupportedChainId, version: string, quoter: Addres
     } } },
     note: stage === 1
       ? (blockHash !== undefined
-        ? 'Run this eth_call on YOUR node (pinned at blockHash) and decode it. If the direct route crosses other tokens, decode returns a second call pinned at the same block hash.'
-        : 'Run this eth_call on YOUR node and decode it. If the direct route crosses other tokens, a second call is needed and it is pinned at the block hash of this one: '
+        ? 'Run this eth_call on YOUR node (pinned at blockHash) and decode it. Unless the token is the dollar token or its decimals() fails, decode returns a second call '
+          + '(every via again, plus the reference ladder of the marginal price, and any via the direct route discovers) pinned at the same block hash.'
+        : 'Run this eth_call on YOUR node and decode it. Unless the token is the dollar token or its decimals() fails, decode returns a second call (every via again, '
+          + 'plus the reference ladder of the marginal price). If the direct route crosses other tokens, that call is pinned at the block hash of this one: '
           + 'read the header first (eth_getBlockByNumber), pass its hash as blockHash and run this call there, or the value is "not measured".')
-      : 'Second and last call: every via, pinned at the block hash of the first call (requireCanonical), so all of them come from one block. '
-        + 'If your node answers an error (the block was reorganised away), start again from stage 1.',
+      : (blockHash !== undefined
+        ? 'Second and last call: every via and the reference ladder, pinned at the block hash of the first call (requireCanonical), so all of them come from one block. '
+          + 'If your node answers an error (the block was reorganised away), start again from stage 1.'
+        : 'Second and last call: every via and the reference ladder in one call, so all of them come from one block; it re-reads decimals() and checks tokenDecimals.'),
   };
 }
 
@@ -145,7 +191,7 @@ export function prepareUsd(chainId: SupportedChainId, version: string | null | u
   return { ok: true, body: preparedBody(chainId, dep.version, dep.contracts.quoter, t, amountIn, defaultVias(chainId, t), 1, h) };
 }
 
-type ParsedUsd = { chainId: SupportedChainId; version: string; quoter: Address; token: Address; amountIn: bigint; stage: 1 | 2; vias: Via[]; blockNumber?: bigint; blockHash?: Hex };
+type ParsedUsd = { chainId: SupportedChainId; version: string; quoter: Address; token: Address; amountIn: bigint; stage: 1 | 2; vias: Via[]; blockNumber?: bigint; blockHash?: Hex; tokenDecimals?: number | null };
 
 function parseUsdRequest(raw: unknown): { ok: true; r: ParsedUsd } | Fail {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('bad_request', 'usd.request must be the object the USD prepare returned');
@@ -170,9 +216,17 @@ function parseUsdRequest(raw: unknown): { ok: true; r: ParsedUsd } | Fail {
   const base = defaultVias(cid, token);
   if (r.stage === 1) return { ok: true, r: { chainId: cid, version: dep.version, quoter: dep.contracts.quoter, token, amountIn, stage: 1, vias: base, blockHash } };
 
-  // Stage 2: the default vias (re-derived, never read from the caller), then the discovered ones, checked.
-  if (typeof r.blockNumber !== 'string' || !INT.test(r.blockNumber)) return bad('bad_request', 'usd.request.blockNumber missing');
-  if (!Array.isArray(r.vias) || r.vias.length > MAX_VIAS || r.vias.length <= base.length) return bad('bad_request', `usd.request.vias: ${base.length + 1}-${MAX_VIAS} entries`);
+  // Stage 2: the default vias (re-derived, never read from the caller), then the discovered ones, checked,
+  // then the reference ladder, its sizes re-derived from tokenDecimals (checked against decimals() at decode).
+  if (base.length === 0) return bad('bad_request', 'usd.request.stage: the dollar token has no second call');
+  const td = r.tokenDecimals;
+  if (td !== null && !(typeof td === 'number' && Number.isInteger(td) && td >= 0 && td <= 77)) return bad('bad_request', 'usd.request.tokenDecimals must be an integer 0..77 or null');
+  if (!Array.isArray(r.vias) || r.vias.length > MAX_VIAS || r.vias.length < base.length) return bad('bad_request', `usd.request.vias: ${base.length}-${MAX_VIAS} entries`);
+  const discovered = r.vias.length > base.length;
+  if (!discovered && td === null) return bad('bad_request', 'usd.request: a second call with no discovered via needs tokenDecimals');
+  if (r.blockNumber !== undefined || discovered) {
+    if (typeof r.blockNumber !== 'string' || !INT.test(r.blockNumber)) return bad('bad_request', 'usd.request.blockNumber missing');
+  }
   const { usdc: d, weth } = CHAINS[cid];
   const seen = new Set([token, d, weth].map((a) => a.toLowerCase()));
   const vias: Via[] = [...base];
@@ -185,7 +239,8 @@ function parseUsdRequest(raw: unknown): { ok: true; r: ParsedUsd } | Fail {
     seen.add((p[1] as string).toLowerCase());
     vias.push({ path: [token, getAddress(p[1] as string), d], ref: BigInt(ref) });
   }
-  return { ok: true, r: { chainId: cid, version: dep.version, quoter: dep.contracts.quoter, token, amountIn, stage: 2, vias, blockNumber: BigInt(r.blockNumber), blockHash } };
+  const blockNumber = typeof r.blockNumber === 'string' ? BigInt(r.blockNumber) : undefined;
+  return { ok: true, r: { chainId: cid, version: dep.version, quoter: dep.contracts.quoter, token, amountIn, stage: 2, vias, blockNumber, blockHash, tokenDecimals: td } };
 }
 
 type Res = { success: boolean; returnData: Hex };
@@ -245,6 +300,71 @@ function discoveredVias(route: Route, token: Address, chainId: SupportedChainId,
   return out;
 }
 
+/** One via from its leg readings (pure): measured with its value, or not measured with the reason. */
+export function viaReading(v: Via, specs: LegSpec[], ms: ({ out: bigint } | { reason: string })[]): { json: Record<string, unknown>; usd: bigint | null } {
+  const legJson = specs.map((l, i) => ({
+    tokenIn: l.tokenIn, tokenOut: l.tokenOut, amountIn: l.amountIn.toString(),
+    ...('out' in ms[i] ? { out: (ms[i] as { out: bigint }).out.toString() } : {}),
+  }));
+  const scaled = v.ref !== undefined ? { scaledFrom: v.ref.toString() } : {};
+  const failed = ms.find((m) => 'reason' in m) as { reason: string } | undefined;
+  if (failed) return { json: { path: v.path, status: 'not measured', reason: failed.reason, legs: legJson, ...scaled }, usd: null };
+  const outs = ms.map((m) => (m as { out: bigint }).out);
+  const usd = outs.length === 1 ? outs[0] : (outs[0] * outs[1]) / v.ref!;
+  if (usd === 0n) return { json: { path: v.path, status: 'not measured', reason: 'scaled value is 0', legs: legJson, ...scaled }, usd: null };
+  return { json: { path: v.path, status: 'measured', usd: usd.toString(), legs: legJson, ...scaled }, usd };
+}
+
+export type UsdRungReading = { amountIn: bigint; vias: { json: Record<string, unknown>; usd: bigint | null }[] };
+
+/** The marginal price, marginal value and impact from readings of one block (pure; the SDK's semantics).
+ *  Each rung is the MIN over its measured vias; the chosen rung is the first that read at least
+ *  USD_LADDER_STEP, else the highest that measured. The rung sizes must be usdReferenceSizes(tokenDecimals,
+ *  amountIn), with tokenDecimals the decimals() read in the same call, or nothing marginal is measured.
+ *  `refused` is the decoder's reason not to use the ladder at all. Identity: price 1, no reference. */
+export function usdMarginal(r: { identity: boolean; tokenDecimals: number | null; dollarDecimals: number | null; amountIn: bigint;
+  usdValue: bigint | null; rungs: UsdRungReading[]; refused?: string }) {
+  const rows = r.rungs.map((g) => {
+    const got = g.vias.filter((v) => v.usd !== null).map((v) => v.usd as bigint);
+    return { amountIn: g.amountIn, usdValue: got.length === 0 ? null : got.reduce((a, b) => (b < a ? b : a)), vias: g.vias.map((v) => v.json) };
+  });
+  const no = (reason: string) => ({ chosen: null as number | null, final: false, reason });
+  const pick = (): { chosen: number | null; final: boolean; reason?: string } => {
+    if (r.refused !== undefined) return no(r.refused);
+    if (r.tokenDecimals === null) return no("the token's decimals() failed: no reference size");
+    const want = usdReferenceSizes(r.tokenDecimals, r.amountIn);
+    if (want.length === 0) return no('no reference size for these decimals');
+    if (rows.length !== want.length || rows.some((g, i) => g.amountIn !== want[i])) return no('the reference readings are not the reference sizes for these decimals');
+    const fin = rows.findIndex((g) => g.usdValue !== null && g.usdValue >= USD_LADDER_STEP);
+    if (fin >= 0) return { chosen: fin, final: true };
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].usdValue !== null) return { chosen: i, final: false };
+    return no('no reference rung measured');
+  };
+  const choice = r.identity ? null : pick();
+  const ref = r.identity
+    ? { size: r.amountIn, usd: r.amountIn }
+    : choice!.chosen === null ? null : { size: rows[choice!.chosen].amountIn, usd: rows[choice!.chosen].usdValue! };
+  const priceE18 = ref === null || r.tokenDecimals === null || r.dollarDecimals === null
+    ? 0n
+    : (ref.usd * 10n ** BigInt(r.tokenDecimals + 18)) / (ref.size * 10n ** BigInt(r.dollarDecimals));
+  const mv = ref === null ? null : (r.amountIn * ref.usd) / ref.size;
+  const marginalUsdValue = mv === null || mv === 0n ? null : mv;
+  // impact = 1 − usdValue / (amountIn · ref.usd / ref.size), exact, truncated toward zero
+  const impactBps = ref === null || r.usdValue === null
+    ? null
+    : Number(((r.amountIn * ref.usd - r.usdValue * ref.size) * 10_000n) / (r.amountIn * ref.usd));
+  return {
+    marginalUnitPrice: priceE18 === 0n ? 'not measured' : formatUnits(priceE18, 18),
+    marginalUsdValue: marginalUsdValue === null ? null : marginalUsdValue.toString(),
+    marginalUsd: marginalUsdValue === null || r.dollarDecimals === null ? 'not measured' : formatUnits(marginalUsdValue, r.dollarDecimals),
+    impactBps,
+    reference: choice === null ? null : {
+      rungs: rows.map((g) => ({ amountIn: g.amountIn.toString(), usdValue: g.usdValue === null ? null : g.usdValue.toString(), vias: g.vias })),
+      ...choice,
+    },
+  };
+}
+
 /** Decode one USD eth_call result: the value, or (stage 1 only) the second call to run. `blockHash` is the
  *  hash of the block the stage-1 call ran at (also read from the request when prepare pinned it). Pure. */
 export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: unknown): { ok: true; body: Record<string, unknown> } | Fail {
@@ -260,7 +380,10 @@ export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: un
   if (typeof rawResult !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(rawResult) || rawResult.length > MAX_RESULT_HEX) {
     return bad('bad_result', 'usd.result must be the 0x hex your node returned for the prepared eth_call');
   }
-  const legs = q.vias.flatMap((v) => legsOf(v, q.amountIn));
+  const nBase = defaultVias(q.chainId, q.token).length;
+  const sizes = q.stage === 2 && q.tokenDecimals != null ? usdReferenceSizes(q.tokenDecimals, q.amountIn) : [];
+  const ladder = ladderLegs(q.chainId, q.token, sizes);
+  const legs = [...q.vias.flatMap((v) => legsOf(v, q.amountIn)), ...ladder];
   let results: readonly Res[];
   try {
     results = decodeFunctionResult({ abi: MC3_ABI, functionName: 'aggregate3', data: rawResult as Hex }) as readonly Res[];
@@ -294,11 +417,14 @@ export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: un
       ok: true, mode: 'usd', complete: true,
       chainId: q.chainId, version: q.version, label: dollarLabel(q.chainId), dollarToken: d, dollarDecimals: dD,
       token: q.token, amountIn: q.amountIn.toString(), tokenDecimals: dT, blockNumber: block.toString(),
-      usdValue: null, usd: 'not measured', unitPrice: 'not measured', vias: [], spread: null, reason,
+      usdValue: null, usd: 'not measured', unitPrice: 'not measured',
+      marginalUnitPrice: 'not measured', marginalUsdValue: null, marginalUsd: 'not measured', impactBps: null, reference: null,
+      vias: [], spread: null, reason,
       rpc: { requests: q.stage }, basis: USD_BASIS,
     },
   });
-  if (q.stage === 2 && blockHash === undefined) {
+  // Only discovered vias depend on the first call's block; a ladder-only second call re-reads everything.
+  if (q.stage === 2 && q.vias.length > nBase && blockHash === undefined) {
     return notMeasured('no blockHash: this second call is not pinned to the block hash of the first, so its vias may come from another block');
   }
   const measured = legs.map((l, i) => measureLeg(results[head + i], l));
@@ -306,7 +432,6 @@ export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: un
   // Stage 2: the discovered vias come from the stage-1 direct route. Re-read at this block, the direct route
   // must cross the same tokens with the same amounts; otherwise the two calls ran at different blocks.
   if (q.stage === 2) {
-    const nBase = defaultVias(q.chainId, q.token).length;
     const again = nBase > 0 && 'out' in measured[0] ? discoveredVias(measured[0].route, q.token, q.chainId, MAX_VIAS - nBase) : [];
     const key = (vs: Via[]) => vs.map((v) => `${v.path[1].toLowerCase()}:${v.ref}`).join(',');
     if (key(again) !== key(q.vias.slice(nBase))) {
@@ -315,16 +440,18 @@ export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: un
     }
   }
 
-  // Stage 1: if the direct route crosses other tokens, every via is re-read in ONE call at this block.
+  // Stage 1: every via is re-read in ONE second call, with the reference ladder (sizes from the decimals read
+  // here) and the vias the direct route discovers; the latter only pinned at this block's hash.
   const direct = measured[0];
-  if (q.stage === 1 && direct && 'out' in direct) {
-    const extra = discoveredVias(direct.route, q.token, q.chainId, MAX_VIAS - q.vias.length);
-    if (extra.length > 0) {
-      if (blockHash === undefined) {
-        return notMeasured('no blockHash: the route crosses other tokens and the second call can only be pinned to the block hash of the first; '
-          + 'run stage 1 at a block hash and pass it as blockHash');
-      }
-      const next = preparedBody(q.chainId, q.version, q.quoter, q.token, q.amountIn, [...q.vias, ...extra], 2, blockHash, block);
+  if (q.stage === 1 && !identity) {
+    const extra = direct && 'out' in direct ? discoveredVias(direct.route, q.token, q.chainId, MAX_VIAS - q.vias.length) : [];
+    if (extra.length > 0 && blockHash === undefined) {
+      return notMeasured('no blockHash: the route crosses other tokens and the second call can only be pinned to the block hash of the first; '
+        + 'run stage 1 at a block hash and pass it as blockHash');
+    }
+    if (extra.length > 0 || (dT !== null && usdReferenceSizes(dT, q.amountIn).length > 0)) {
+      const next = preparedBody(q.chainId, q.version, q.quoter, q.token, q.amountIn, [...q.vias, ...extra], 2, blockHash,
+        blockHash !== undefined ? block : undefined, dT);
       return { ok: true, body: { ok: true, mode: 'usd', complete: false, blockNumber: block.toString(), next } };
     }
   }
@@ -338,25 +465,23 @@ export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: un
   let k = 0;
   for (const v of q.vias) {
     const vl = legsOf(v, q.amountIn);
-    const ms = vl.map(() => measured[k++]);
-    const legJson = vl.map((l, i) => ({
-      tokenIn: l.tokenIn, tokenOut: l.tokenOut, amountIn: l.amountIn.toString(),
-      ...('out' in ms[i] ? { out: (ms[i] as { out: bigint }).out.toString() } : {}),
-    }));
-    const failed = ms.find((m) => 'reason' in m) as { reason: string } | undefined;
-    if (failed) {
-      vias.push({ path: v.path, status: 'not measured', reason: failed.reason, legs: legJson, ...(v.ref !== undefined ? { scaledFrom: v.ref.toString() } : {}) });
-      continue;
-    }
-    const outs = ms.map((m) => (m as { out: bigint }).out);
-    const usd = outs.length === 1 ? outs[0] : (outs[0] * outs[1]) / v.ref!;
-    if (usd === 0n) {
-      vias.push({ path: v.path, status: 'not measured', reason: 'scaled value is 0', legs: legJson, scaledFrom: v.ref!.toString() });
-      continue;
-    }
-    values.push(usd);
-    vias.push({ path: v.path, status: 'measured', usd: usd.toString(), legs: legJson, ...(v.ref !== undefined ? { scaledFrom: v.ref.toString() } : {}) });
+    const one = viaReading(v, vl, vl.map(() => measured[k++]));
+    vias.push(one.json);
+    if (one.usd !== null) values.push(one.usd);
   }
+  // The reference ladder: per rung, T -> D and (unless T is WETH) T -> WETH with the main WETH via's
+  // WETH -> D leg (measured[2]: direct is leg 0, the WETH via legs 1 and 2).
+  const { usdc: dollar, weth } = CHAINS[q.chainId];
+  const rungs = sizes.map((size, j) => {
+    const at = k + j * nBase;
+    const dv: Via = { path: [q.token, dollar] };
+    const rv = [viaReading(dv, legsOf(dv, size), [measured[at]])];
+    if (nBase === 2) {
+      const wv: Via = { path: [q.token, weth, dollar], ref: WAD };
+      rv.push(viaReading(wv, legsOf(wv, size), [measured[at + 1], measured[2]]));
+    }
+    return { amountIn: size, vias: rv };
+  });
 
   const usdValue = values.length ? values.reduce((a, b) => (b < a ? b : a)) : null;
   const max = values.length ? values.reduce((a, b) => (b > a ? b : a)) : null;
@@ -364,16 +489,19 @@ export function decodeUsd(rawReq: unknown, rawResult: unknown, rawBlockHash?: un
     ? { min: usdValue.toString(), max: max.toString(), diff: (max - usdValue).toString(), bps: (((max - usdValue) * 10_000n) / max).toString() }
     : null;
   const usd = usdValue !== null && dD !== null ? formatUnits(usdValue, dD) : 'not measured';
-  const unitPrice = usdValue !== null && dT !== null && dD !== null
-    ? formatUnits((usdValue * 10n ** BigInt(dT + 18)) / (q.amountIn * 10n ** BigInt(dD)), 18)
-    : 'not measured';
+  // The unit price is the marginal price (never usdValue / amountIn). A stage-2 request whose tokenDecimals is
+  // not the decimals() read in this call sized its ladder for another token: nothing marginal is measured.
+  const marginal = usdMarginal({
+    identity, tokenDecimals: dT, dollarDecimals: dD, amountIn: q.amountIn, usdValue, rungs,
+    refused: q.stage === 2 && dT !== null && q.tokenDecimals !== dT ? 'usd.request.tokenDecimals is not the decimals() read in this call: the ladder is not sized for this token' : undefined,
+  });
   return {
     ok: true,
     body: {
       ok: true, mode: 'usd', complete: true,
       chainId: q.chainId, version: q.version, label: dollarLabel(q.chainId), dollarToken: d, dollarDecimals: dD,
       token: q.token, amountIn: q.amountIn.toString(), tokenDecimals: dT, blockNumber: block.toString(),
-      usdValue: usdValue === null ? null : usdValue.toString(), usd, unitPrice, vias, spread,
+      usdValue: usdValue === null ? null : usdValue.toString(), usd, unitPrice: marginal.marginalUnitPrice, ...marginal, vias, spread,
       rpc: { requests: q.stage }, basis: USD_BASIS,
     },
   };

@@ -127,7 +127,8 @@ const QUOTE_SCHEMA = {
 const USD_SCHEMA = {
   type: 'object',
   description: 'A USD value decoded from YOUR node\'s aggregate3 answer: complete (usdValue, or "not measured" with a reason, never 0) '
-    + 'or, when the route crosses other tokens, complete false with `next`, the second call pinned at the first call\'s block hash.',
+    + 'or complete false with `next`: the second call, which re-reads every via with the reference ladder of the marginal price (unless the token is '
+    + 'the dollar token or its decimals() fails), pinned at the first call\'s block hash when the route crosses other tokens.',
   properties: {
     ok: { type: 'boolean', enum: [true] },
     mode: { type: 'string', enum: ['usd'] },
@@ -144,7 +145,15 @@ const USD_SCHEMA = {
     blockNumber: { type: 'string' },
     usdValue: { type: ['string', 'null'], description: 'minimum over measured vias, in dollar-token units; null when none is measured' },
     usd: { type: 'string', description: 'usdValue in dollars, or "not measured"' },
-    unitPrice: { type: 'string', description: 'dollars per whole token, or "not measured"' },
+    unitPrice: { type: 'string', description: 'dollars per whole token at the reference size (the marginal price, = marginalUnitPrice), or "not measured"; '
+      + 'not usdValue / amountIn, which falls with the size of the amount' },
+    marginalUnitPrice: { type: 'string', description: 'dollars per whole token at the reference size, 18 decimals, or "not measured"' },
+    marginalUsdValue: { type: ['string', 'null'], description: 'amountIn at the marginal price, in dollar-token units (rounded down); null when not measured' },
+    marginalUsd: { type: 'string', description: 'marginalUsdValue in dollars, or "not measured"' },
+    impactBps: { type: ['integer', 'null'], description: 'price impact of the amount: 1 - usdValue / marginalUsdValue, in basis points, signed, truncated toward zero; '
+      + 'both readings carry the same fee; null when either side is not measured' },
+    reference: { type: ['object', 'null'], description: 'the reference ladder (rungs: amountIn, usdValue = min over its vias, vias), chosen rung, final, '
+      + 'and reason when no marginal price; null for the dollar token itself' },
     vias: { type: 'array', items: { type: 'object' } },
     spread: { type: ['object', 'null'] },
     reason: { type: 'string', description: 'why the value is "not measured" when no via could be measured at a block hash' },

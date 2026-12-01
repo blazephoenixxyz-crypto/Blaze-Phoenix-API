@@ -48,8 +48,10 @@ such as `2.0.0`); without it, each chain uses its newest deployed version.
   route crosses) that values the amount in "USD (via USDC)" (USDG on Robinhood Chain).
   The dollar token counts as 1 USD; no oracle or third-party price. The value is the
   minimum over the measured paths; a path that cannot be measured says `not measured`,
-  never 0 (`worker/usd.ts`). When the route crosses other tokens, decode returns a
-  second call pinned at the block hash of the first (EIP-1898, `requireCanonical`);
+  never 0 (`worker/usd.ts`). `unitPrice` is the marginal price, read on a reference
+  ladder in a second call (not `usdValue / amountIn`), with `marginalUsdValue` and
+  `impactBps`. When the route crosses other tokens, that second call is pinned at
+  the block hash of the first (EIP-1898, `requireCanonical`);
   pass that hash as `blockHash` on prepare or `usd.blockHash` on decode, or the value
   is `not measured` (never a call pinned by number).
 - **Token finder.** `GET /api/token/find?chain=base&query=PEPE` returns only the
