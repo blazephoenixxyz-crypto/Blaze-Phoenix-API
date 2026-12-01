@@ -40,7 +40,7 @@ import { BLOCK_TIME_SEC } from '../src/config/blockTime';
 import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
-  prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
+  prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
   minOutFor, DEFAULT_SLIPPAGE_BPS,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
@@ -185,13 +185,14 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   if (rawRcpt) {
     if (!HEX_ADDR.test(rawRcpt.trim())) return err(400, 'bad_recipient', 'recipient must be a 0x address');
     try { recipient = getAddress(rawRcpt.trim()); } catch { return err(400, 'bad_recipient', 'recipient checksum invalid'); }
+    if (/^0x0{40}$/i.test(recipient)) return err(400, 'bad_recipient', 'recipient must not be the zero address');
   }
 
   let slippageBps: number | undefined;
   const rawSlip = searchParams.get('slippageBps');
   if (rawSlip !== null) {
     const n = Number(rawSlip);
-    if (!Number.isInteger(n) || n < 0 || n > 5_000) {
+    if (!/^\d+$/.test(rawSlip) || !Number.isInteger(n) || n < 0 || n > 5_000) {
       return err(400, 'bad_slippage', 'slippageBps must be an integer between 0 and 5000');
     }
     slippageBps = n;
@@ -201,7 +202,7 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   const rawDl = searchParams.get('deadlineSec');
   if (rawDl !== null) {
     const n = Number(rawDl);
-    if (!Number.isInteger(n) || n < 10 || n > MAX_DEADLINE_SEC) {
+    if (!/^\d+$/.test(rawDl) || !Number.isInteger(n) || n < 10 || n > MAX_DEADLINE_SEC) {
       return err(400, 'bad_deadline', `deadlineSec must be an integer between 10 and ${MAX_DEADLINE_SEC}`);
     }
     deadlineSec = n;
@@ -219,11 +220,14 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
     return err(400, 'bad_version', 'version must be latest, 1, 2 or a full semver like 2.0.0');
   }
 
+  const rawExact = searchParams.get('exact');
+  if (rawExact !== null && !['0', '1', 'true', 'false'].includes(rawExact)) return err(400, 'bad_request', 'exact must be 1 or 0');
+
   return {
     ok: true,
     params: {
       chainId, tokenIn, tokenOut, amountIn, nativeIn, nativeOut,
-      exact: searchParams.get('exact') === '1',
+      exact: rawExact === '1' || rawExact === 'true',
       recipient, slippageBps, deadlineSec,
       ...(userMinOut !== undefined ? { userMinOut } : {}),
       ...(version !== undefined ? { version: version.trim() } : {}),
@@ -273,7 +277,7 @@ async function ethCall(
           jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'],
         }),
       });
-      if (!res.ok) continue;
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
       const body = (await res.json()) as {
         result?: `0x${string}`;
         error?: { message?: string; data?: `0x${string}` };
@@ -582,8 +586,9 @@ export async function handleDecode(request: Request): Promise<Response> {
       return json(400, { ok: false, code: 'too_many', error: `items: 1–${MAX_PREPARE_BATCH}` });
     }
     const results = body.items.map((it) => {
-      const r = decodeQuote((it as { request?: unknown })?.request, (it as { result?: unknown })?.result);
-      return r.ok ? r.body : { ok: false, code: r.code, error: r.message };
+      const req = (it as { request?: unknown })?.request;
+      const r = decodeQuote(req, (it as { result?: unknown })?.result);
+      return r.ok ? attachUsdOut(req, r.body) : { ok: false, code: r.code, error: r.message };
     });
     return json(200, { ok: true, count: results.length, results });
   }
@@ -698,6 +703,9 @@ export function parseBatchBody(raw: unknown, max = MAX_BATCH):
     }
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      if ((k === 'amountIn' || k === 'amount' || k === 'userMinOut') && typeof v === 'number' && !(Number.isSafeInteger(v) && v >= 0)) {
+        return bad('bad_item', `parameter "${k}" as a number must be a safe integer; send larger amounts as a decimal string`);
+      }
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
         sp.set(k, String(v));
       } else {
@@ -933,7 +941,7 @@ export async function rpcJson(chainId: SupportedChainId, method: string, params:
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       });
-      if (!res.ok) continue;
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
       const body = (await res.json()) as { result?: unknown };
       if (body.result !== undefined) return body.result;
     } catch { /* next endpoint */ } finally { clearTimeout(timer); }
@@ -948,9 +956,8 @@ async function chainStats(chainId: SupportedChainId) {
     windowBlocks: Number(STATS_SPAN[chainId]),
     windowHoursApprox: Math.round((Number(STATS_SPAN[chainId]) * SECS_PER_BLOCK[chainId]) / 360) / 10,
   };
-  const tipHex = (await rpcJson(chainId, 'eth_blockNumber', [])) as string | undefined;
-  if (!tipHex) return { ...base, ok: false as const };
-  const tip = BigInt(tipHex);
+  const tip = hexQuantity(await rpcJson(chainId, 'eth_blockNumber', []));
+  if (tip === null) return { ...base, ok: false as const };
   const from = tip > STATS_SPAN[chainId] ? tip - STATS_SPAN[chainId] : 0n;
   const range = { fromBlock: `0x${from.toString(16)}`, toBlock: 'latest' };
   // "Execution beat the quote" is measured per generation, never assumed:
@@ -1003,7 +1010,10 @@ async function chainStats(chainId: SupportedChainId) {
 const TAPE_KEEP = 15;
 const TAPE_MAX_CHUNKS = 12;
 export async function handleTape(url: URL): Promise<Response> {
-  const chainId = resolveChainParam(url.searchParams.get('chain') ?? url.searchParams.get('chainId')) ?? 8453;
+  // Base only when no chain is sent; a chain that is sent and does not resolve is refused, never read as Base.
+  const chainRaw = url.searchParams.get('chain') ?? url.searchParams.get('chainId');
+  const chainId = chainRaw === null ? 8453 : resolveChainParam(chainRaw);
+  if (!chainId) return json(400, { ok: false, code: 'bad_chain', error: `unknown chain — use one of: ${CHAIN_ORDER.join(', ')} (or base/eth/optimism/arbitrum/robinhood)` });
   if (!isDexLive(chainId)) return json(400, { ok: false, code: 'chain_not_live', error: 'chain not live' });
   // v2: the body gained chunksScanned/chunksOk/measured. Bump so the 2-minute
   // edge cache cannot keep serving v1 bodies that lack them.
@@ -1011,9 +1021,8 @@ export async function handleTape(url: URL): Promise<Response> {
   const hit = await edgeGet(CACHE_KEY);
   if (hit) return json(200, hit, 60);
   const c = CHAINS[chainId];
-  const tipHex = (await rpcJson(chainId, 'eth_blockNumber', [])) as string | undefined;
-  if (!tipHex) return json(502, { ok: false, error: 'rpc unreachable' });
-  const tip = BigInt(tipHex);
+  const tip = hexQuantity(await rpcJson(chainId, 'eth_blockNumber', []));
+  if (tip === null) return json(502, { ok: false, error: 'rpc unreachable' });
   const span = STATS_SPAN[chainId];
   const swaps: { txHash: string; user: string; tokenIn: string; tokenOut: string; amountIn: string; amountOut: string; legs: number; blockNumber: string }[] = [];
   let to = tip;
@@ -1289,7 +1298,6 @@ export function handleManifest(): Response {
       Fee: {
         signature: 'Fee(address indexed token, uint256 amount, uint256 toT1, uint256 toT2)',
         topic0: toEventSelector('Fee(address,uint256,uint256,uint256)'),
-        versions: '2.x',
       },
       Surplus: {
         signature: 'Surplus(address indexed token, uint256 amount)',

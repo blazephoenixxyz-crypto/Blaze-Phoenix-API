@@ -87,7 +87,7 @@ export async function resolveSymbolViaDex(
       `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(symbol)}`,
       { signal: ctrl.signal, headers: { accept: 'application/json' } },
     );
-    if (!res.ok) return undefined;
+    if (!res.ok) { await res.body?.cancel().catch(() => {}); return undefined; }
     const body = (await res.json()) as { pairs?: DexPair[] };
     return pickBestPair(body.pairs, DEX_SLUG[chainId], symbol);
   } catch {

@@ -151,8 +151,9 @@ function parseUsdRequest(raw: unknown): { ok: true; r: ParsedUsd } | Fail {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('bad_request', 'usd.request must be the object the USD prepare returned');
   const r = raw as Record<string, unknown>;
   if (r.kind !== 'usd') return bad('bad_request', 'usd.request.kind must be "usd"');
-  // A primitive first: Number() of an object can throw (a null toString) instead of answering bad_chain.
-  if (typeof r.chainId !== 'number' && typeof r.chainId !== 'string') return bad('bad_chain', 'usd.request.chainId is not a BlazePhoenix chain');
+  // An integer number or a decimal string first: Number() of an object can throw (a null toString), and Number() of
+  // true, '0x2105' or ' 8453' would read as a chain.
+  if (!(Number.isSafeInteger(r.chainId) || (typeof r.chainId === 'string' && /^\d+$/.test(r.chainId)))) return bad('bad_chain', 'usd.request.chainId is not a BlazePhoenix chain');
   const chainId = Number(r.chainId);
   if (!(chainId in CHAINS)) return bad('bad_chain', 'usd.request.chainId is not a BlazePhoenix chain');
   const cid = chainId as SupportedChainId;

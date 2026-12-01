@@ -273,6 +273,8 @@ export const UINT256_MAX = (1n << 256n) - 1n;
 /** The ONE integer-string rule of the API: decimal digits, no sign, and <= 2^256-1 (78 digits alone
  *  admit values above it). Every entry point (REST, decode, the OpenAPI pattern's limit) shares it. */
 export const isUint256Str = (s: string): boolean => INT.test(s) && BigInt(s) <= UINT256_MAX;
+/** A JSON-RPC quantity as nodes send it (0x-prefixed hex, at most 256 bits), else null. */
+export const hexQuantity = (v: unknown): bigint | null => (typeof v === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(v) ? BigInt(v) : null);
 const FNS: readonly QuoterFn[] = ['previewPlan', 'previewPlanWithMinOut', 'previewPlanExact', 'previewAndEncode', 'previewAndEncodeWithMinOut'];
 
 type Fail = { ok: false; status: number; code: string; message: string };
@@ -282,6 +284,7 @@ const bad = (code: string, message: string): Fail => ({ ok: false, status: 400, 
 export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedRequest; contracts: ContractSet } | Fail {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('bad_request', 'request must be the object /api/quote/prepare returned');
   const r = raw as Record<string, unknown>;
+  if (!(Number.isSafeInteger(r.chainId) || (typeof r.chainId === 'string' && /^\d+$/.test(r.chainId)))) return bad('bad_chain', 'request.chainId is not a BlazePhoenix chain');
   const chainId = Number(r.chainId);
   if (!(chainId in CHAINS)) return bad('bad_chain', 'request.chainId is not a BlazePhoenix chain');
   if (typeof r.version !== 'string') return bad('bad_version', 'request.version missing');
@@ -293,14 +296,15 @@ export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedReq
   if (typeof r.amountIn !== 'string' || !isUint256Str(r.amountIn) || BigInt(r.amountIn) === 0n) return bad('bad_amount', 'request.amountIn must be a positive integer string');
   if (r.userMinOut !== undefined && (typeof r.userMinOut !== 'string' || !isUint256Str(r.userMinOut))) return bad('bad_request', 'request.userMinOut must be an integer string');
   if (r.recipient !== undefined && (typeof r.recipient !== 'string' || !HEX_ADDR.test(r.recipient))) return bad('bad_recipient', 'request.recipient must be an address');
+  if (r.recipient !== undefined && /^0x0{40}$/i.test(r.recipient as string)) return bad('bad_recipient', 'request.recipient must not be the zero address');
   if (r.deadline !== undefined && (typeof r.deadline !== 'string' || !isUint256Str(r.deadline))) return bad('bad_deadline', 'request.deadline must be unix seconds');
   if (r.slippageBps !== undefined && (!Number.isInteger(r.slippageBps) || (r.slippageBps as number) < 0 || (r.slippageBps as number) > 5_000)) {
     return bad('bad_slippage', 'request.slippageBps must be an integer between 0 and 5000');
   }
   if (r.recipient !== undefined && r.deadline === undefined) return bad('bad_deadline', 'request.deadline missing');
   const fn = r.fn as QuoterFn;
-  if (fn.startsWith('previewAndEncode') && (!isV2(dep.version) || r.recipient === undefined)) {
-    return bad('bad_request', `${fn} needs a 2.x deployment and a recipient`);
+  if (fn.startsWith('previewAndEncode') && (!isV2(dep.version) || r.recipient === undefined || r.nativeIn === true)) {
+    return bad('bad_request', `${fn} needs a 2.x deployment and a recipient, and no nativeIn (it encodes a token-in swap with value 0)`);
   }
   return {
     ok: true,
@@ -334,6 +338,8 @@ export function previewMismatches(pv: Preview, req: PreparedRequest): string[] {
   if (pv.effectiveMinOut !== (pv.userMinOut > pv.ironFloor ? pv.userMinOut : pv.ironFloor)) out.push('effectiveMinOut is not max(userMinOut, ironFloor)');
   if (pv.netOut > pv.grossOut) out.push('netOut above grossOut');
   if (pv.canExecute && pv.netOut < pv.effectiveMinOut) out.push('executable below its own minimum');
+  // An empty route is the Quoter's no-route answer (blocked by the Phoenix Check); a non-empty one must answer this pair.
+  if (pv.route.hops.length > 0 && !routeIsConsistent(pv.route, req.tokenIn, req.tokenOut)) out.push('route does not connect tokenIn → tokenOut');
   if (overspends(pv.route, BigInt(req.amountIn))) out.push('route spends more than the requested amountIn');
   out.push(...routeSumMismatches(pv.route), ...packMismatches(pv, req.version));
   return out;

@@ -82,7 +82,7 @@ try {
   const { QUOTER_ABI, ROUTER_ABI } = await load('src/abis/blaze.ts');
   const { decodeQuote } = await load('worker/codec.ts');
   const { resolveTokenParam, parseQuoteParams, prepareFromParams, handleQuoteFirstParty, BZPX_COMING_SOON,
-    handleManifest, handleDeployments, handleDiscovery, handleHealth, handleDecode } = await load('worker/quoteApi.ts');
+    handleManifest, handleDeployments, handleDiscovery, handleHealth, handleDecode, parseBatchBody } = await load('worker/quoteApi.ts');
   const { handleBadge, handleSolvencyReport, SOLVENCY_COMING_SOON } = await load('worker/solvency.ts');
   const { handleOpenapi } = await load('worker/openapi.ts');
   const { handleMcp } = await load('worker/mcp.ts');
@@ -141,6 +141,11 @@ try {
   const bodies = [handleManifest(), handleDeployments(), handleDiscovery(), handleHealth(), handleOpenapi(),
     badgeRes, solvRes, mcpList, cliRes, bzPrep.message].map((r) => (typeof r === 'string' ? r : r.text()));
   const served = (await Promise.all(bodies)).join('\n').toLowerCase();
+  // Fee is emitted by the 1.x Router live on chain and by the 2.x Router source alike, so the manifest
+  // scopes it to no generation, as Swap. mutant: put back versions: '2.x' on events.Fee -> red.
+  const manifestEvents = (await handleManifest().json()).events;
+  check('manifest: events.Fee is not scoped to 2.x (the live 1.x Router emits it too)',
+    !!manifestEvents?.Fee?.topic0 && !('versions' in manifestEvents.Fee));
   const { SITE } = await load('src/config/site.ts');
   const published = new Set([
     '0x' + '0'.repeat(40), '0x' + 'e'.repeat(40), SITE.protocol.admin, ...SITE.protocol.feeSplit.map((f) => f.address),
@@ -239,6 +244,13 @@ try {
   check('preview: a hop output that is not the sum of its legs -> result_mismatch', refused(preview(legOff, pack(legOff, down)), /sum of its legs/));
   const totalOff = { ...live, totalOut: T + 1_000n };
   check('preview: a totalOut that is not the last hop output -> result_mismatch', refused(preview(totalOff, pack(totalOff, down)), /last hop/));
+  // mutant: drop the routeIsConsistent test in previewMismatches -> a WETH->USDC preview answers a request for another pair
+  check('input: preview whose route does not connect the requested tokenIn -> tokenOut -> result_mismatch 422',
+    refused(honest, /does not connect/, { ...req1, tokenOut: base.weth }) && refused(honest, /does not connect/, { ...req1, tokenIn: base.usdc, tokenOut: base.weth }) && decode(honest, req1).ok);
+  // mutant: drop the hops.length > 0 guard -> the Quoter's empty no-route preview turns into result_mismatch
+  { const e = { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false };
+    const d = decode(preview(e, { grossOut: 0n, protocolFee: 0n, safetyBuffer: 0n, netOut: 0n }));
+    check('input: preview with an empty route still decodes, verdict blocked', d.ok && d.body.checks.verdict === 'blocked'); }
   // The exact pass holds the same sums (previewPlanExact returns the route and, on 1.x, its total).
   const exact = (r) => decodeQuote({ ...req1, fn: 'previewPlanExact' },
     encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...r, singleOut: r.totalOut }, r.totalOut] }));
@@ -355,6 +367,187 @@ try {
       refused(preview(two, { ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
   } finally {
     Object.assign(set2, saved);
+  }
+  // ── Input validation: `exact` takes 1/0/true/false like `usd`; anything else is a 400. ──
+  {
+    const qs = 'chain=base&in=WETH&out=USDC&amountIn=1000000000000000000';
+    const ex = (v) => parseQuoteParams(new URLSearchParams(`${qs}&exact=${v}`));
+    // mutant: accept only '1' as exact (drop 'true') -> exact=true parses as preview
+    check('input: exact=true -> exact mode', ex('true').ok && ex('true').params.exact === true);
+    check('input: exact=1 -> exact mode; exact=0 and exact=false -> preview',
+      ex('1').params?.exact === true && ex('0').ok && ex('0').params.exact === false && ex('false').ok && ex('false').params.exact === false);
+    // mutant: drop the enum check on exact -> exact=yes parses as preview
+    check('input: exact=yes -> 400 bad_request', !ex('yes').ok && ex('yes').status === 400 && ex('yes').code === 'bad_request');
+    // mutant: accept only '1' as exact -> the batch item { exact: true } (sent as "true") parses as preview
+    const bb = parseBatchBody({ requests: [{ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000', exact: true }] });
+    const bq = bb.ok ? parseQuoteParams(bb.items[0]) : bb;
+    check('input: batch item with exact: true -> exact mode', bq.ok && bq.params.exact === true);
+  }
+  // ── Input validation: request.chainId in decode is an integer number or a decimal string. ──
+  {
+    const cc = (chainId) => { try { const r = decodeQuote({ chainId }, '0x'); return r.ok ? 'ok' : r.code; } catch { return 'threw'; } };
+    // mutant: chainId via Number() without the type/format check -> '0x2105', ' 8453', [8453], true read as a chain
+    check('input: decode request.chainId true, 1.5, "0x2105", " 8453", [8453], an object -> bad_chain',
+      [true, 1.5, '0x2105', ' 8453', [8453], { toString: null }].every((c) => cc(c) === 'bad_chain'));
+    check('input: decode request.chainId 8453 and "8453" pass the chain check', cc(8453) !== 'bad_chain' && cc('8453') !== 'bad_chain' && cc(8453) !== 'threw');
+  }
+  // ── Input validation: an amount sent as a JSON number must be a safe integer (no rounding, no 1.5). ──
+  {
+    const { callTool: mcpTool } = await load('worker/mcp.ts');
+    const base3 = { chain: 'base', in: 'WETH', out: 'USDC' };
+    const big = JSON.parse('{"a":1000000000000000001}').a; // rounds to 1000000000000000000 as a JS number
+    const item = (extra) => parseBatchBody({ requests: [{ ...base3, amountIn: '1000000', ...extra }] });
+    // mutant: drop the safe-integer check in parseBatchBody -> rounded or fractional amounts reach the quote
+    check('input: batch amountIn/userMinOut as an unsafe or fractional number -> bad_item',
+      [{ amountIn: big }, { amountIn: 1.5 }, { amountIn: -1 }, { userMinOut: big }, { userMinOut: 0.5 }].every((e) => { const r = item(e); return !r.ok && r.code === 'bad_item'; }));
+    check('input: batch amountIn as a safe integer number or a decimal string, numeric chain -> accepted',
+      item({ amountIn: 1000000 }).ok && item({ amountIn: '1000000000000000001' }).ok && item({ chain: 8453, userMinOut: 0 }).ok);
+    // The `amount` alias (read by parseQuoteParams when amountIn is absent) gets the same guard.
+    const alias = (v) => parseBatchBody({ requests: [{ ...base3, amount: v }] });
+    const aliasAmt = (v) => { const r = alias(v); if (!r.ok) return r.code; const p = parseQuoteParams(r.items[0]); return p.ok ? p.params.amountIn : p.code; };
+    // mutant: drop `k === 'amount'` from the parseBatchBody guard -> 1000000000000000001 is quoted as 10^18
+    check('input: batch amount (alias of amountIn) as an unsafe, fractional or negative number -> 400 bad_item',
+      [big, 1.5, -1].every((v) => { const r = alias(v); return !r.ok && r.status === 400 && r.code === 'bad_item'; }));
+    check('input: batch amount as a safe integer number or a decimal string -> quoted at that exact amount; "-1" -> bad_amount',
+      aliasAmt(1000000) === 1000000n && aliasAmt('1000000000000000001') === 1000000000000000001n && aliasAmt('-1') === 'bad_amount');
+    // mutant: drop the safe-integer check in the MCP prepare_quote -> a rounded amount is quoted
+    check('input: MCP prepare_quote amountIn/userMinOut as an unsafe number -> error',
+      mcpTool('prepare_quote', { ...base3, amountIn: big }).isError && mcpTool('prepare_quote', { ...base3, amountIn: '1000000', userMinOut: big }).isError);
+    const mOk = mcpTool('prepare_quote', { ...base3, amountIn: '1000000000000000001' });
+    check('input: MCP prepare_quote amountIn as a decimal string or a safe integer -> prepared',
+      !mOk.isError && mOk.body.request.amountIn === '1000000000000000001' && !mcpTool('prepare_quote', { ...base3, amountIn: 1000000 }).isError);
+  }
+  // ── Input validation: MCP prepare_quote reads usd and exact as the REST flags do, and refuses the rest. ──
+  {
+    const { callTool: mcpT } = await load('worker/mcp.ts');
+    const q = (extra) => mcpT('prepare_quote', { chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', ...extra });
+    // mutant: accept only true | 'true' | '1' for usd again -> usd: 1 is dropped without a word
+    check('input: MCP prepare_quote usd: 1 -> request.usd = true', [1, true, 'true', '1'].every((v) => { const r = q({ usd: v }); return !r.isError && r.body.request.usd === true; }));
+    check('input: MCP prepare_quote usd: 0 | false -> no usd block', [0, false, 'false', '0'].every((v) => { const r = q({ usd: v }); return !r.isError && !('usd' in r.body.request); }));
+    // mutant: drop the refusal of a value outside the flag set -> usd: 'yes' / exact: 2 quote as if unset
+    check('input: MCP prepare_quote usd or exact outside 1/0/true/false -> bad_request',
+      [{ usd: 'yes' }, { usd: 2 }, { exact: 2 }, { exact: 'on' }].every((a) => { const r = q(a); return r.isError && r.body.code === 'bad_request'; }));
+  }
+  // ── Upstream calls: a non-2xx answer's body is cancelled, not left open, before moving on. ──
+  {
+    const { rpcJson: rpcJ, handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
+    const { resolveSymbolViaDex } = await load('src/lib/symbolResolve.ts');
+    const realFetch = globalThis.fetch;
+    let sent = 0;
+    let cancelled = 0;
+    globalThis.fetch = async () => { sent++; return new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 503 }); };
+    const run = async (f) => { sent = 0; cancelled = 0; try { await f(); } catch { /* counted below */ } return sent > 0 && cancelled === sent; };
+    try {
+      // mutant: drop the body cancel before `continue` in rpcJson -> each refused endpoint's body stays open
+      check('upstream: rpcJson cancels the body of every non-2xx endpoint it skips', await run(() => rpcJ(8453, 'eth_blockNumber', [])));
+      // mutant: drop the body cancel before `continue` in ethCall -> the first-party quote leaves bodies open
+      check('upstream: first-party quote cancels the body of every non-2xx eth_call answer',
+        await run(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
+      // mutant: drop the body cancel before returning undefined in resolveSymbolViaDex
+      check('upstream: resolveSymbolViaDex cancels the body of a non-2xx DexScreener answer', await run(() => resolveSymbolViaDex(8453, 'PEPE')));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+  // ── RPC answers: the chain tip is read only from a 0x-prefixed hex quantity. ──
+  {
+    const { handleTape, handleStats } = await load('worker/quoteApi.ts');
+    const realFetch = globalThis.fetch;
+    let tipAnswer;
+    globalThis.fetch = async (_url, init) => {
+      const { method } = JSON.parse(init?.body ?? '{}');
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: method === 'eth_blockNumber' ? tipAnswer : [] }), { status: 200 });
+    };
+    try {
+      const tapeAt = async (tip) => { tipAnswer = tip; try { return (await handleTape(new URL('https://blazephoenix.xyz/api/tape?chain=base'))).status; } catch { return 'threw'; } };
+      const odd = [];
+      for (const t of ['12', '0x', ' 0x10', '0x10 ', '0xzz', 16]) odd.push(await tapeAt(t));
+      // mutant: BigInt(tipHex) without the hex-quantity test in handleTape -> '12' reads as block 12, '0x' throws
+      check('rpc: /api/tape with an eth_blockNumber that is not a 0x hex quantity -> 502, never a tip', odd.every((s) => s === 502));
+      check('rpc: /api/tape with eth_blockNumber 0x10 -> 200', (await tapeAt('0x10')) === 200);
+      const statsAt = async (tip) => { tipAnswer = tip; try { return (await (await handleStats()).json()).chains; } catch { return 'threw'; } };
+      const oddStats = [];
+      for (const t of ['12', '0x', '0xzz']) oddStats.push(await statsAt(t));
+      // mutant: BigInt(tipHex) without the hex-quantity test in chainStats -> '12' is scanned as a tip
+      check('rpc: /api/stats with an eth_blockNumber that is not a 0x hex quantity -> every chain ok: false',
+        oddStats.every((cs) => Array.isArray(cs) && cs.length > 0 && cs.every((c) => c.ok === false)));
+      const goodStats = await statsAt('0x10');
+      check('rpc: /api/stats with eth_blockNumber 0x10 -> chains scanned', Array.isArray(goodStats) && goodStats.some((c) => c.ok === true));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+  // ── Input validation: slippageBps and deadlineSec are decimal integers, nothing Number() also reads. ──
+  {
+    const prepQ = (k, v) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', [k]: v }));
+    const odd = ['', ' ', '0x32', '5e1', ' 50 ', '50.0', '+50'];
+    // mutant: drop the decimal-digits test before Number(slippageBps) -> '' reads as 0 and '0x32' as 50
+    check('input: prepare slippageBps not written in decimal digits -> 400 bad_slippage',
+      odd.every((v) => { const r = prepQ('slippageBps', v); return !r.ok && r.status === 400 && r.code === 'bad_slippage'; }));
+    check('input: prepare slippageBps=50 -> prepared', prepQ('slippageBps', '50').ok);
+    // mutant: drop the decimal-digits test before Number(deadlineSec) -> '0x3c' reads as 60
+    check('input: prepare deadlineSec not written in decimal digits -> 400 bad_deadline',
+      ['', '0x3c', '6e1', ' 60 ', '60.0'].every((v) => { const r = prepQ('deadlineSec', v); return !r.ok && r.status === 400 && r.code === 'bad_deadline'; }));
+    check('input: prepare deadlineSec=60 -> prepared', prepQ('deadlineSec', '60').ok);
+  }
+  // ── Input validation: a chain that is sent must resolve; Base is the tape default only when none is sent. ──
+  {
+    const { handleTape } = await load('worker/quoteApi.ts');
+    const { callTool: mcpTool } = await load('worker/mcp.ts');
+    const realFetch = globalThis.fetch;
+    const fetched = [];
+    globalThis.fetch = async (input) => { fetched.push(String(input?.url ?? input)); return new Response('{}', { status: 503 }); };
+    try {
+      const tape = async (q) => { const r = await handleTape(new URL(`https://blazephoenix.xyz/api/tape${q}`)); return { status: r.status, body: await r.json() }; };
+      const bad = [await tape('?chain=foo'), await tape('?chainId=99999'), await tape('?chain=')];
+      // mutant: restore `?? 8453` on an unresolved chain in handleTape -> chain=foo reads Base
+      check('input: /api/tape with a chain that does not resolve -> 400 bad_chain, nothing fetched',
+        bad.every((t) => t.status === 400 && t.body.code === 'bad_chain') && fetched.length === 0);
+      const none = await tape('');
+      check('input: /api/tape without a chain still reads Base (not bad_chain)', none.body.code !== 'bad_chain' && fetched.length > 0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    // mutant: restore the chain = base default in the MCP prepare_quote -> a call without chain quotes Base
+    const noChain = mcpTool('prepare_quote', { in: 'WETH', out: 'USDC', amountIn: '1000000' });
+    check('input: MCP prepare_quote without chain (required in its schema) -> bad_chain', noChain.isError && noChain.body.code === 'bad_chain');
+  }
+  // ── Input validation: the zero address is not a recipient (prepare and decode). ──
+  {
+    const Z = `0x${'0'.repeat(40)}`;
+    const R = '0x00000000000000000000000000000000000000b0';
+    const prep = (rcpt) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000', recipient: rcpt }));
+    // mutant: drop the zero-address test in parseQuoteParams -> calldata paying 0x0 is prepared
+    check('input: prepare with recipient 0x000…000 -> 400 bad_recipient', [Z, Z.toUpperCase().replace('0X', '0x')].every((z) => { const r = prep(z); return !r.ok && r.status === 400 && r.code === 'bad_recipient'; }));
+    check('input: prepare with a non-zero recipient -> prepared', prep(R).ok);
+    const dreq = (recipient) => ({ chainId: 8453, version: '1.0.0', fn: 'previewPlan', tokenIn: base.weth, tokenOut: base.usdc, amountIn: '1000000', recipient });
+    // mutant: drop the zero-address test in decodeQuote -> a request paying 0x0 gets calldata
+    check('input: decode request.recipient 0x000…000 -> 400 bad_recipient', (() => { const d = decodeQuote(dreq(Z), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_recipient'; })());
+    check('input: decode request.recipient non-zero passes the recipient check', decodeQuote(dreq(R), '0x').code !== 'bad_recipient');
+  }
+  // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
+  // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
+  // that pulls the wrapped token while the request says the native coin is paid.
+  {
+    const set2 = DEPLOYMENTS.versions.find((v) => v.version === '2.0.0').chains[8453];
+    const saved = { ...set2 };
+    Object.assign(set2, {
+      core: '0x00000000000000000000000000000000000000c0', hub: '0x00000000000000000000000000000000000000a1',
+      solver: '0x00000000000000000000000000000000000000a2', router: '0x00000000000000000000000000000000000000a3',
+      quoter: '0x00000000000000000000000000000000000000a4',
+    });
+    try {
+      const R = '0x00000000000000000000000000000000000000b0';
+      const enc = (fn, nativeIn) => decodeQuote({ chainId: 8453, version: '2.0.0', fn, tokenIn: base.weth, tokenOut: base.usdc,
+        amountIn: '1000000', nativeIn, recipient: R, deadline: '9999999999' }, '0x');
+      // mutant: drop the nativeIn test from the previewAndEncode guard in parsePreparedRequest -> the pair is decoded
+      check('input: decode previewAndEncode/WithMinOut with nativeIn: true -> 400 bad_request',
+        ['previewAndEncode', 'previewAndEncodeWithMinOut'].every((fn) => { const d = enc(fn, true); return !d.ok && d.status === 400 && d.code === 'bad_request' && /nativeIn/.test(d.message); }));
+      check('input: decode previewAndEncode with nativeIn: false passes the guard',
+        ['previewAndEncode', 'previewAndEncodeWithMinOut'].every((fn) => { const d = enc(fn, false); return !/nativeIn/.test(d.message ?? '') && d.code !== 'bad_version'; }));
+    } finally {
+      Object.assign(set2, saved);
+    }
   }
   // ── Staking: two independent deployments, each pinned by (chainId, address, codehash). ──
   // Test chainIds 31337 and 31338 stand for the two deployments; the same address on both is the
@@ -805,6 +998,16 @@ try {
     const dq = callTool('decode_quote', { request: prepMcp.body.request, result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [qpv, qpv.route, false] }) });
     check('usd MCP: prepare_quote usd:true -> decode_quote carries usdOut valuing tokenOut at amountOut',
       !prepMcp.isError && !dq.isError && dq.body.usdOut?.request?.token === base.usdc && dq.body.usdOut.request.amountIn === dq.body.amountOut);
+    // The batch form of /api/quote/decode answers each item as the single form does.
+    // mutant: return r.body without attachUsdOut in the handleDecode items branch -> no usdOut per item
+    const qres = encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [qpv, qpv.route, false] });
+    const batchDec = async (req) => (await handleDecode(new Request('https://blazephoenix.xyz/api/quote/decode',
+      { method: 'POST', body: JSON.stringify({ items: [{ request: req, result: qres }] }) }))).json();
+    const bU = (await batchDec(withUsd.body.request)).results?.[0];
+    check('usd REST: decode items[] with request.usd = true -> each item carries usdOut valuing tokenOut at amountOut',
+      bU?.ok === true && bU.usdOut?.request?.token === base.usdc && bU.usdOut.request.amountIn === bU.amountOut);
+    const bP = (await batchDec(plain.body.request)).results?.[0];
+    check('usd REST: decode items[] without request.usd -> no usdOut', bP?.ok === true && !('usdOut' in bP));
     // blockHash on every surface (mutant: REST/MCP drop the blockHash)
     const hh = `0x${'cd'.repeat(32)}`;
     const withH = prepareFromParams(sp(`chain=base&in=WETH&out=USDC&amountIn=1000000000000000000&usd=1&blockHash=${hh}`));
@@ -828,6 +1031,10 @@ try {
     check('usd REST: an object chainId -> 400 bad_chain', objHttp.status === 400 && (await objHttp.json()).code === 'bad_chain');
     check('usd decode: chainId as the number prepare wrote and as a decimal string still decode',
       typeof r1.chainId === 'number' && decodeUsd(r1, agg(parityEntries)).ok && decodeUsd({ ...r1, chainId: '8453' }, agg(parityEntries)).ok);
+    // mutant: usd.request.chainId via Number() of any primitive -> true, '0x2105', ' 8453' read as a chain
+    const uc = (chainId) => decodeUsd({ ...r1, chainId }, agg(parityEntries));
+    check('input: usd decode chainId true, 1.5, "0x2105", " 8453" -> bad_chain',
+      [true, 1.5, '0x2105', ' 8453'].every((c) => uc(c).code === 'bad_chain'));
     // Spend bound (mutant M-l: drop the overspends test in measureLeg): a leg route that spends more than the leg amount
     // is not this leg's answer, so it is "not measured", never valued as the requested amount.
     const over = decodeUsd(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], 2n * A, 9_000_000n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));

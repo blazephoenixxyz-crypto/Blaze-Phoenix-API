@@ -201,11 +201,17 @@ export function callTool(name: string, args: Json): { text: string; isError: boo
     for (const k of Object.keys(QUOTE_PARAMS)) {
       const v = args[k];
       if (v === undefined || v === null || v === '') continue;
-      if (k === 'exact') { if (v === true || v === 'true' || v === '1') sp.set('exact', '1'); continue; }
-      if (k === 'usd') { if (v === true || v === 'true' || v === '1') sp.set('usd', '1'); continue; }
+      if (k === 'exact' || k === 'usd') {
+        const on = v === true || v === 1 || v === 'true' || v === '1';
+        if (!on && v !== false && v !== 0 && v !== 'false' && v !== '0') return out({ ok: false, code: 'bad_request', error: `${k} must be true or false` });
+        if (on) sp.set(k, '1');
+        continue;
+      }
+      if ((k === 'amountIn' || k === 'userMinOut') && typeof v === 'number' && !(Number.isSafeInteger(v) && v >= 0)) {
+        return out({ ok: false, code: k === 'amountIn' ? 'bad_amount' : 'bad_min_out', error: `${k} as a number must be a safe integer; send larger amounts as a decimal string` });
+      }
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') sp.set(k, String(v));
     }
-    if (!sp.has('chain')) sp.set('chain', 'base');
     const r = prepareFromParams(sp);
     return out(r.ok ? r.body : { ok: false, code: r.code, error: r.message });
   }
