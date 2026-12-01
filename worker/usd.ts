@@ -217,9 +217,9 @@ function preparedBody(chainId: SupportedChainId, version: string, quoter: Addres
     } } },
     note: part === null
       ? (blockHash !== undefined
-        ? 'Run this eth_call on YOUR node (pinned at blockHash) and decode it. Unless the token is the dollar token or its decimals() fails, decode returns the next call: '
-          + 'the vias the direct route discovers (if any), then the reference ladder of the marginal price, each pinned at this block hash.'
-        : 'Run this eth_call on YOUR node and decode it. Without a block hash the value comes from this one call and the marginal price is "not measured": '
+        ? 'Run this eth_call on YOUR node (pinned at blockHash) and decode it. Unless the token is the dollar token, decode returns the next call: '
+          + 'the vias the direct route discovers (if any), then the reference ladder of the marginal price (omitted if decimals() fails), each pinned at this block hash.'
+        : 'Run this eth_call on YOUR node and decode it. Without a block hash the value comes from this one call and the marginal price is "not measured" (the dollar token itself: 1): '
           + 'its reference ladder runs in later calls pinned at the block hash of this one. To measure it, read the header first (eth_getBlockByNumber), '
           + 'pass its hash as blockHash and run this call there. If the direct route crosses other tokens, the value needs the hash too.')
       : `Call ${stage} of ${plan.length + 1}: ${part.reads === 'vias' ? 'every via again, with the ones the direct route discovered' : 'the reference ladder of the marginal price'}, `

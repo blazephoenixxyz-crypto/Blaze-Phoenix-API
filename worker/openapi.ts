@@ -129,7 +129,7 @@ const USD_SCHEMA = {
   description: 'A USD value decoded from YOUR node\'s aggregate3 answer: complete (usdValue, or "not measured" with a reason, never 0) '
     + 'or complete false with `next`: the next call (every via again when the route discovers more, then the reference ladder of the marginal price; '
     + 'at most 7 calls, at most 5 previewPlan legs each), pinned at the first call\'s block hash, with the earlier results in request.prior. '
-    + 'Without a block hash no later call runs (unitPrice "not measured").',
+    + 'Without a block hash no later call runs (unitPrice "not measured", except the dollar token: 1).',
   properties: {
     ok: { type: 'boolean', enum: [true] },
     mode: { type: 'string', enum: ['usd'] },
@@ -147,7 +147,7 @@ const USD_SCHEMA = {
     usdValue: { type: ['string', 'null'], description: 'minimum over measured vias, in dollar-token units; null when none is measured' },
     usd: { type: 'string', description: 'usdValue in dollars, or "not measured"' },
     unitPrice: { type: 'string', description: 'dollars per whole token at the reference size (the marginal price, = marginalUnitPrice), or "not measured" '
-      + '(also when decoded without a block hash: the reference ladder runs only in calls pinned at it); not usdValue / amountIn, which falls with the size of the amount' },
+      + '(also when decoded without a block hash, except for the dollar token: the reference ladder runs only in calls pinned at it); not usdValue / amountIn, which falls with the size of the amount' },
     marginalUnitPrice: { type: 'string', description: 'dollars per whole token at the reference size, 18 decimals, or "not measured"' },
     marginalUsdValue: { type: ['string', 'null'], description: 'amountIn at the marginal price, in dollar-token units (rounded down); null when not measured' },
     marginalUsd: { type: 'string', description: 'marginalUsdValue in dollars, or "not measured"' },

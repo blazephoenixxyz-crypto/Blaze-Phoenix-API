@@ -57,7 +57,8 @@ such as `2.0.0`); without it, each chain uses its newest deployed version.
   `request.prior`; pass that hash as `blockHash` on prepare or `usd.blockHash` on
   decode. Without it the value of a route that crosses other tokens is
   `not measured`, and any other value comes from the first call alone with
-  `unitPrice` `not measured` (never a call pinned by number).
+  `unitPrice` `not measured` (never a call pinned by number), except for the
+  dollar token itself, whose `unitPrice` is `1` without a hash.
 - **Token finder.** `GET /api/token/find?chain=base&query=PEPE` returns only the
   addresses two third-party indexes (CoinGecko, Dexscreener) propose for a name or
   ticker, each with the index that proposed it, labelled `unverified proposals`. It
