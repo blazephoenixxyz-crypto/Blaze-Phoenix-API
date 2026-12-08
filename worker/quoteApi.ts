@@ -984,13 +984,15 @@ async function chainStats(chainId: SupportedChainId) {
   if (!Array.isArray(logs)) return { ...base, ok: false as const };
   const traders = new Set<string>();
   for (const log of logs) if (log.topics?.[1]) traders.add(log.topics[1]);
-  let surplusPayouts = 0;
+  // null when the surplus logs were not read (or a log cannot be read): an unread count is not 0.
+  let surplusPayouts: number | null = null;
   if (Array.isArray(surplusLogs)) {
     if (!v2) surplusPayouts = surplusLogs.length;
     else {
+      surplusPayouts = 0;
       for (const l of surplusLogs) {
         const d = l.data ?? '';
-        if (d.length < 2 + 64 * 2) continue;
+        if (d.length < 2 + 64 * 2) { surplusPayouts = null; break; }
         const quoted = BigInt(`0x${d.slice(2, 66)}`);
         const realized = BigInt(`0x${d.slice(66, 130)}`);
         if (realized > quoted) surplusPayouts++;
@@ -1029,7 +1031,7 @@ export async function handleTape(url: URL): Promise<Response> {
   if (hit) return json(200, hit, 60);
   const c = CHAINS[chainId];
   const tip = hexQuantity(await rpcJson(chainId, 'eth_blockNumber', []));
-  if (tip === null) return json(502, { ok: false, error: 'rpc unreachable' });
+  if (tip === null) return json(502, { ok: false, code: 'rpc_unreachable', error: 'rpc unreachable' });
   const span = STATS_SPAN[chainId];
   const swaps: { txHash: string; user: string; tokenIn: string; tokenOut: string; amountIn: string; amountOut: string; legs: number; blockNumber: string }[] = [];
   let to = tip;
@@ -1129,7 +1131,12 @@ export async function handleStats(): Promise<Response> {
     coverage: chains.length ? Number((chainsOk / chains.length).toFixed(2)) : 0,
     measured: chainsOk > 0,
     totalFills: chains.reduce((n, ch) => n + (ch.ok ? ch.fills : 0), 0),
-    totalSurplusPayouts: chains.reduce((n, ch) => n + (ch.ok ? (ch as { surplusPayouts?: number }).surplusPayouts ?? 0 : 0), 0),
+    // null when a chain that answered did not read its surplus: a sum missing a term is not a total.
+    totalSurplusPayouts: chains.reduce<number | null>((n, ch) => {
+      if (!ch.ok || n === null) return n;
+      const s = (ch as { surplusPayouts: number | null }).surplusPayouts;
+      return s === null ? null : n + s;
+    }, 0),
     chains,
   };
   await edgePut(CACHE_KEY, body, 300);

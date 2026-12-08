@@ -629,7 +629,7 @@ export function decodeQuote(rawReq: unknown, rawResult: unknown, nowSec = Math.f
         },
         route: jsonSafe(pv.route),
         checks,
-        ...(tx ? { tx: withBuilderCode(req.chainId, tx), minOut: minOut!.toString(), deadline: req.deadline, entry, encodedBy } : {}),
+        ...(tx ? { tx: withBuilderCode(req.chainId, tx), minOut: minOut!.toString(), recipient: req.recipient, deadline: req.deadline, entry, encodedBy } : {}),
         ...(txError ? { txError } : {}),
         ...(tx && !req.nativeIn ? {
           approval: {

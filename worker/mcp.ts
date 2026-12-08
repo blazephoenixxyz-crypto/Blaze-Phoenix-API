@@ -244,7 +244,7 @@ export async function handleMcp(request: Request): Promise<Response> {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
   // Stateless server: no SSE stream to offer on GET (the spec allows 405 here).
   if (request.method !== 'POST') {
-    return json({ ok: false, error: 'MCP streamable-HTTP: POST JSON-RPC to this endpoint. Docs: https://blazephoenix.xyz/agents' }, 405);
+    return json({ ok: false, code: 'method_not_allowed', error: 'MCP streamable-HTTP: POST JSON-RPC to this endpoint. Docs: https://blazephoenix.xyz/agents' }, 405);
   }
 
   let msg: { jsonrpc?: string; id?: unknown; method?: string; params?: Json };
