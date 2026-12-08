@@ -334,6 +334,17 @@ export const minOutFor = (netOut: bigint, slippageBps: number, floor: bigint): b
   const bySlip = netOut - (netOut * BigInt(slippageBps)) / 10_000n;
   return bySlip > floor ? bySlip : floor;
 };
+/** A userMinOut the quote itself does not reach: above its netOut and above the floor the site
+ *  would set anyway (the SDK's two min_above_exact clauses; the tx path has no exact read, so the
+ *  ceiling is the preview's netOut, with no margin). At such a minimum an honest swap reverts.
+ *  The decode needs no call: it reads previewPlanWithMinOut, where the Quoter's own
+ *  effectiveMinOut carries userMinOut and an executable answer under it is a result_mismatch. */
+export function minAboveQuote(netOut: bigint, floor: bigint, userMinOut: bigint): { code: string; message: string } | undefined {
+  if (userMinOut > netOut && userMinOut > floor) {
+    return { code: 'min_above_quote', message: `userMinOut is above ${netOut}, this quote's netOut: an honest swap at this minimum reverts — no transaction is emitted` };
+  }
+  return undefined;
+}
 const fp = (r: Route) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? `${v}n` : typeof v === 'string' ? v.toLowerCase() : v));
 
 /** The fields a Quoter preview must satisfy by construction (`_pack`), and the ones that tie it

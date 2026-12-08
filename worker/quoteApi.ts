@@ -41,7 +41,7 @@ import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
   prepareQuote, decodeQuote, exactNetOut, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
-  minOutFor, DEFAULT_SLIPPAGE_BPS, MAX_DEADLINE_SEC, MAX_AMOUNT_IN, isZeroAddress,
+  minOutFor, minAboveQuote, DEFAULT_SLIPPAGE_BPS, MAX_DEADLINE_SEC, MAX_AMOUNT_IN, isZeroAddress,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
 import { withBuilderCode } from '../src/lib/builderCode';
@@ -816,13 +816,16 @@ async function execQuote(p: QuoteParams): Promise<{ status: number; body: Record
     // ERC-20 input only — native ETH
     // needs a WETH wrap first, which is the caller's move).
     let tx: { to: `0x${string}`; data: `0x${string}`; value: '0' } | undefined;
+    let txError: { code: string; message: string } | undefined;
     if (p.recipient && !p.nativeIn && pv.canExecute) {
       // Same rule as the decode: the quote net of slippageBps, never under the on-chain
-      // effectiveMinOut, raised to the caller's userMinOut — it can only raise it.
+      // effectiveMinOut, raised to the caller's userMinOut — it can only raise it, up to what
+      // the quote reaches (minAboveQuote, the decode's producer).
       const floor = minOutFor(pv.netOut, p.slippageBps ?? DEFAULT_SLIPPAGE_BPS, pv.effectiveMinOut);
       const userMinOut = p.userMinOut ?? 0n;
       const minOut = userMinOut > floor ? userMinOut : floor;
-      tx = {
+      txError = minAboveQuote(pv.netOut, floor, userMinOut);
+      if (!txError) tx = {
         to: router,
         data: encodeFunctionData({
           abi: ROUTER_ABI,
@@ -868,6 +871,7 @@ async function execQuote(p: QuoteParams): Promise<{ status: number; body: Record
       route: jsonSafe(pv.route),
       checks,
       ...(tx ? { tx: withBuilderCode(p.chainId, tx) } : {}),
+      ...(txError ? { txError } : {}),
       wrapRequired: p.nativeIn,
       unwrapAfter: p.nativeOut, // out=ETH quotes deliver WETH — unwrap is yours
       executeWith: {
