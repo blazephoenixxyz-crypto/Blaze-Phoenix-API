@@ -287,6 +287,33 @@ try {
   const xTx = decodeQuote({ ...req1, fn: 'previewPlanExact', userMinOut: '2290000000', recipient: rcpt, slippageBps: 50, deadline: String(NOW + 120) },
     encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, live.totalOut] }), NOW);
   check('calldata: exact mode with a recipient and userMinOut emits no tx', xTx.ok && xTx.body.mode === 'exact' && xTx.body.tx === undefined);
+  // Deadline window: decode emits calldata only for now < deadline <= now + 3600, the window
+  // prepare allows (deadlineSec 10-3600) and the one the Hermes plugin enforces (bp.py:573).
+  {
+    const decodeAt = (dl, now = NOW) => {
+      const r = { ...txReq(50, 2_300_000_000n), deadline: String(dl) };
+      const pv = preview(live, pack(live, down), 2_300_000_000n);
+      return decodeQuote(r, encodeFunctionResult({ abi: QUOTER_ABI, functionName: r.fn, result: [pv, pv.route, false] }), now);
+    };
+    const emits = (d) => d.ok && d.body.tx !== undefined && d.body.txError === undefined;
+    const refuses = (d, code) => d.ok && d.body.tx === undefined && d.body.minOut === undefined && d.body.txError?.code === code;
+    // mutant: ceiling made exclusive (deadline >= now + 3600 refused) -> the widest deadline prepare hands out is refused
+    check('deadline: now + 3600 (the widest prepare emits) -> tx', emits(decodeAt(NOW + 3_600)));
+    check('deadline: now + 1 -> tx', emits(decodeAt(NOW + 1)));
+    // mutant: no ceiling in decode -> calldata valid for years is emitted
+    check('deadline: now + 3601 -> no tx, txError deadline_too_far', refuses(decodeAt(NOW + 3_601), 'deadline_too_far'));
+    check('deadline: 2^256-1 -> no tx, txError deadline_too_far', refuses(decodeAt((1n << 256n) - 1n), 'deadline_too_far'));
+    // mutant: floor made inclusive (deadline >= now accepted) -> an expiring deadline is emitted
+    check('deadline: now and now - 1 -> no tx, txError deadline_passed',
+      refuses(decodeAt(NOW), 'deadline_passed') && refuses(decodeAt(NOW - 1), 'deadline_passed'));
+    // mutant: the MCP decode_quote stops going through decodeQuote's window -> red
+    const { callTool: mcpDl } = await load('worker/mcp.ts');
+    const pvM = preview(live, pack(live, down), 2_300_000_000n);
+    const viaMcp = mcpDl('decode_quote', { request: { ...txReq(50, 2_300_000_000n), deadline: String(Math.floor(Date.now() / 1000) + 3_600 + 600) },
+      result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanWithMinOut', result: [pvM, pvM.route, false] }) });
+    check('deadline: MCP decode_quote refuses a deadline beyond now + 3600 the same way',
+      !viaMcp.isError && viaMcp.body.tx === undefined && viaMcp.body.txError?.code === 'deadline_too_far');
+  }
   // Base Builder Code (ERC-8021): the Router call on Base ends with the suffix; the swap
   // arguments decode unchanged in front of it; no other chain carries it.
   const SUFFIX = '62635f72723766756131620b0080218021802180218021802180218021';
