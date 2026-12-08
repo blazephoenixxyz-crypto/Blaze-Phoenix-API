@@ -205,7 +205,8 @@ export function callTool(name: string, args: Json): { text: string; isError: boo
     const sp = new URLSearchParams();
     for (const k of Object.keys(QUOTE_PARAMS)) {
       const v = args[k];
-      if (v === undefined || v === null || v === '') continue;
+      // '' is sent, not absent: the REST parser below refuses it as it refuses ?userMinOut= (7413).
+      if (v === undefined || v === null) continue;
       if (k === 'exact' || k === 'usd') {
         const on = v === true || v === 1 || v === 'true' || v === '1';
         if (!on && v !== false && v !== 0 && v !== 'false' && v !== '0') return out({ ok: false, code: 'bad_request', error: `${k} must be true or false` });
@@ -243,7 +244,7 @@ export async function handleMcp(request: Request): Promise<Response> {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
   // Stateless server: no SSE stream to offer on GET (the spec allows 405 here).
   if (request.method !== 'POST') {
-    return json({ ok: false, error: 'MCP streamable-HTTP: POST JSON-RPC to this endpoint. Docs: https://blazephoenix.xyz/agents' }, 405);
+    return json({ ok: false, code: 'method_not_allowed', error: 'MCP streamable-HTTP: POST JSON-RPC to this endpoint. Docs: https://blazephoenix.xyz/agents' }, 405);
   }
 
   let msg: { jsonrpc?: string; id?: unknown; method?: string; params?: Json };

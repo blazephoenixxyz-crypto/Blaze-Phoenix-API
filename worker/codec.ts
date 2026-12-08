@@ -52,6 +52,8 @@ export type Preview = {
 export const HARD_IMPACT_BPS = 2_000;
 export const CAUTION_IMPACT_BPS = 200;
 export const DEFAULT_SLIPPAGE_BPS = 50;
+/** Widest deadline horizon: prepare takes deadlineSec 10..this, decode emits a tx only up to now + this. */
+export const MAX_DEADLINE_SEC = 3_600;
 /** An eth_call result bigger than this is not a Quoter answer. */
 export const MAX_RESULT_HEX = 400_000;
 
@@ -273,6 +275,10 @@ export const UINT256_MAX = (1n << 256n) - 1n;
 /** The ONE integer-string rule of the API: decimal digits, no sign, and <= 2^256-1 (78 digits alone
  *  admit values above it). Every entry point (REST, decode, the OpenAPI pattern's limit) shares it. */
 export const isUint256Str = (s: string): boolean => INT.test(s) && BigInt(s) <= UINT256_MAX;
+/** Largest amountIn: the Router takes amounts as uint128 and refuses above (the SDK's bound). */
+export const MAX_AMOUNT_IN = (1n << 128n) - 1n;
+/** The zero address is never a token (nor a recipient). */
+export const isZeroAddress = (a: string): boolean => /^0x0{40}$/i.test(a);
 /** A JSON-RPC quantity as nodes send it (0x-prefixed hex, at most 256 bits), else null. */
 export const hexQuantity = (v: unknown): bigint | null => (typeof v === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(v) ? BigInt(v) : null);
 const FNS: readonly QuoterFn[] = ['previewPlan', 'previewPlanWithMinOut', 'previewPlanExact', 'previewAndEncode', 'previewAndEncodeWithMinOut'];
@@ -293,7 +299,10 @@ export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedReq
   if (typeof r.fn !== 'string' || !FNS.includes(r.fn as QuoterFn)) return bad('bad_request', 'request.fn is not a Quoter preview function');
   if (typeof r.tokenIn !== 'string' || !HEX_ADDR.test(r.tokenIn)) return bad('bad_token_in', 'request.tokenIn must be an address');
   if (typeof r.tokenOut !== 'string' || !HEX_ADDR.test(r.tokenOut)) return bad('bad_token_out', 'request.tokenOut must be an address');
+  if (isZeroAddress(r.tokenIn)) return bad('bad_token_in', 'request.tokenIn must not be the zero address');
+  if (isZeroAddress(r.tokenOut)) return bad('bad_token_out', 'request.tokenOut must not be the zero address');
   if (typeof r.amountIn !== 'string' || !isUint256Str(r.amountIn) || BigInt(r.amountIn) === 0n) return bad('bad_amount', 'request.amountIn must be a positive integer string');
+  if (BigInt(r.amountIn) > MAX_AMOUNT_IN) return bad('bad_amount', 'request.amountIn is above 2^128-1, the Router limit');
   if (r.userMinOut !== undefined && (typeof r.userMinOut !== 'string' || !isUint256Str(r.userMinOut))) return bad('bad_request', 'request.userMinOut must be an integer string');
   if (r.recipient !== undefined && (typeof r.recipient !== 'string' || !HEX_ADDR.test(r.recipient))) return bad('bad_recipient', 'request.recipient must be an address');
   if (r.recipient !== undefined && /^0x0{40}$/i.test(r.recipient as string)) return bad('bad_recipient', 'request.recipient must not be the zero address');
@@ -325,6 +334,17 @@ export const minOutFor = (netOut: bigint, slippageBps: number, floor: bigint): b
   const bySlip = netOut - (netOut * BigInt(slippageBps)) / 10_000n;
   return bySlip > floor ? bySlip : floor;
 };
+/** A userMinOut the quote itself does not reach: above its netOut and above the floor the site
+ *  would set anyway (the SDK's two min_above_exact clauses; the tx path has no exact read, so the
+ *  ceiling is the preview's netOut, with no margin). At such a minimum an honest swap reverts.
+ *  The decode needs no call: it reads previewPlanWithMinOut, where the Quoter's own
+ *  effectiveMinOut carries userMinOut and an executable answer under it is a result_mismatch. */
+export function minAboveQuote(netOut: bigint, floor: bigint, userMinOut: bigint): { code: string; message: string } | undefined {
+  if (userMinOut > netOut && userMinOut > floor) {
+    return { code: 'min_above_quote', message: `userMinOut is above ${netOut}, this quote's netOut: an honest swap at this minimum reverts — no transaction is emitted` };
+  }
+  return undefined;
+}
 const fp = (r: Route) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? `${v}n` : typeof v === 'string' ? v.toLowerCase() : v));
 
 /** The fields a Quoter preview must satisfy by construction (`_pack`), and the ones that tie it
@@ -341,7 +361,7 @@ export function previewMismatches(pv: Preview, req: PreparedRequest): string[] {
   // An empty route is the Quoter's no-route answer (blocked by the Phoenix Check); a non-empty one must answer this pair.
   if (pv.route.hops.length > 0 && !routeIsConsistent(pv.route, req.tokenIn, req.tokenOut)) out.push('route does not connect tokenIn → tokenOut');
   if (overspends(pv.route, BigInt(req.amountIn))) out.push('route spends more than the requested amountIn');
-  out.push(...routeSumMismatches(pv.route), ...packMismatches(pv, req.version));
+  out.push(...chainOverspends(pv.route), ...routeSumMismatches(pv.route), ...packMismatches(pv, req.version));
   return out;
 }
 
@@ -354,6 +374,19 @@ function routeSumMismatches(route: Route): string[] {
   });
   const last = route.hops[route.hops.length - 1];
   if (last && last.expectedOut !== route.totalOut) out.push('totalOut is not the last hop output');
+  return out;
+}
+
+/** The preview's hop chain: hop 0 is bounded by the request (`overspends`), hop i by what hop i-1
+ *  delivered. The Solver builds hop i on hop i-1's gross output and reports what it committed
+ *  (`_buildHop`: committedIn, at most that output; `_paysWhatItWalks` rescales both alike), so a
+ *  hop may spend less than the hop before it delivered, never more. The exact pass holds the
+ *  stricter chain in `exactMismatches`. */
+function chainOverspends(route: Route): string[] {
+  const out: string[] = [];
+  for (let i = 1; i < route.hops.length; i++) {
+    if (overspends({ ...route, hops: route.hops.slice(i) }, route.hops[i - 1].expectedOut)) out.push(`hop ${i} spends more than hop ${i - 1} delivers`);
+  }
   return out;
 }
 
@@ -380,8 +413,11 @@ function packMismatches(pv: Preview, version: string): string[] {
     for (let c = 0; c < times; c++) left -= part(left, SITE.protocol.feeBps);
     return grossOut - left;
   };
-  const fees = v2 && route.hops.length > 1 ? [feeCharged(1), feeCharged(route.hops.length)] : [feeCharged(1)];
-  if (!fees.includes(pv.protocolFee)) out.push('protocolFee is not the fee on grossOut');
+  // How many times the 2.x Router charges a multi-hop route is the Quoter's own answer in the
+  // result: `bridgeUsed` names the anchor hop's input (one charge) or is zero when no hop's input
+  // is a bridge (every hop pays). The count follows it; it is never "either".
+  const charges = v2 && route.hops.length > 1 && /^0x0{40}$/i.test(pv.bridgeUsed) ? route.hops.length : 1;
+  if (pv.protocolFee !== feeCharged(charges)) out.push('protocolFee is not the fee on grossOut');
   const afterFee = grossOut > pv.protocolFee ? grossOut - pv.protocolFee : 0n;
   const least = part(afterFee, Math.min(SAFETY_CAP_BPS, Math.max(0, legs - 2)));
   if (v2 ? pv.safetyBuffer < least || pv.safetyBuffer > part(afterFee, SAFETY_CAP_BPS) : pv.safetyBuffer !== least) {
@@ -419,16 +455,29 @@ export const EXACT_SCOPE = {
     + 'transfer still quotes here. To test that, simulate the swap transaction from the holder on your node.',
 } as const;
 
-/** 2.x takes the protocol fee where its Router takes it: on the output of a single hop, on the
- *  INPUT of the anchor hop of a multi-hop route (every hop when none is a bridge). On a 2.x
- *  multi-hop route every figure in the route is therefore already net, and exactOut is the total. */
+/** 2.x takes the protocol fee where its Router takes it (`BPC.feeCalendar`): on the INPUT of the
+ *  anchor hop of a multi-hop route (every hop when none is a bridge), and on a single hop on its
+ *  OUTPUT only when that hop ends in a bridge, on its input otherwise. On a 2.x multi-hop route
+ *  every figure in the route is therefore already net, and exactOut is the total. On a 2.x single
+ *  hop the route keeps the gross dry-run total and exactOut is the Quoter's net either way: the
+ *  total less the fee where the output pays, the funded figure where the input pays. The bridge
+ *  registry is on chain and this decode is pure, so it cannot tell which: it bounds the scalar by
+ *  the gross total from above and by one fee under the output deduction from below. */
 const feeOnHopInput = (req: PreparedRequest, route: Route): boolean => isV2(req.version) && route.hops.length > 1;
+
+/** The net output of an exact result: 2.x returns it net (the Quoter's execution-grade floor,
+ *  wherever the Router takes the fee); 1.x returns the dry-run total, gross, so the fee comes off
+ *  here, rounded up as the Router takes it. One producer for the decode and the first-party quote. */
+export const exactNetOut = (version: string, exactOut: bigint): bigint =>
+  isV2(version) ? exactOut : exactOut - protocolFeeOn(exactOut);
 
 /** previewPlanExact by construction: the route connects the request and spends at most its
  *  amountIn on hop 0; each hop's output is the sum of its legs and is the next hop's input (on a
  *  2.x multi-hop route, a charged hop's input is that output less the fee); the last hop's output
  *  is route.totalOut == route.singleOut. The scalar: gross on 1.x (measured on the deployed
- *  Quoters); on 2.x net — the total less the fee rounded up on one hop, the total itself on more. */
+ *  Quoters); on 2.x net — on more than one hop the total itself, on one hop at most the gross
+ *  total (an input-charged hop pays more than the total less the fee: the venue prices the net
+ *  input on a concave curve) and never a whole extra fee under the total less the fee. */
 export function exactMismatches(route: Route, exactOut: bigint, req: PreparedRequest): string[] {
   const out: string[] = [];
   const h = route.hops;
@@ -450,11 +499,15 @@ export function exactMismatches(route: Route, exactOut: bigint, req: PreparedReq
   // on the venues as the Router funds it (the fee comes off the input where the Router takes it there,
   // and a venue's output is a step function of its input), so the scalar can sit a few wei under
   // `want`, never above it, and never a whole extra fee under it (that would be a second deduction).
+  // A 2.x single hop whose INPUT pays (no bridge out) sits above `want`, up to the gross total: the
+  // ceiling there is route.totalOut. A forged scalar inside that band only raises a minimum taken
+  // from it, so the swap reverts rather than delivering less.
   // 1.x returns the dry-run total itself: equality.
-  const wrong = v2 ? exactOut > want || exactOut <= want - protocolFeeOn(want) : exactOut !== want;
+  const ceiling = v2 && !onInput ? route.totalOut : want;
+  const wrong = v2 ? exactOut > ceiling || exactOut <= want - protocolFeeOn(want) : exactOut !== want;
   if (wrong) {
     out.push(onInput ? 'exactOut is not the route total (2.x multi-hop: the fee is already out)'
-      : v2 ? 'exactOut is not totalOut net of the protocol fee' : 'exactOut is not the route total');
+      : v2 ? 'exactOut is not within one fee of totalOut net of the protocol fee, nor above totalOut' : 'exactOut is not the route total');
   }
   return out;
 }
@@ -483,18 +536,21 @@ export function decodeQuote(rawReq: unknown, rawResult: unknown, nowSec = Math.f
       if (mismatch.length) {
         return { ok: false, status: 422, code: 'result_mismatch', message: `result is not the Quoter's answer to this request: ${mismatch.join(', ')}` };
       }
-      // amountOut is net of the protocol fee on every path (the documented contract).
-      // On a 2.x multi-hop route the fee was taken from an input, in another token: there is
-      // no gross output to report, so the fee fields say where it was taken instead.
-      const fees = feeOnHopInput(req, route)
-        ? { amountOut: exactOut.toString(), quote: { netOut: exactOut.toString(), feeBps: SITE.protocol.feeBps, feeTakenOn: 'anchor-hop input' } }
+      // amountOut is net of the protocol fee on every path (the documented contract), from the one
+      // producer, exactNetOut. 2.x: the Quoter's net scalar. On a multi-hop route the fee was taken
+      // from an input, in another token; on a single hop from the output or the input, as the
+      // on-chain bridge registry decides: there is no gross output to report, so the fee fields
+      // say where it is taken instead. 1.x: the gross total less the fee on the output.
+      const fees = isV2(req.version)
+        ? { amountOut: exactOut.toString(), quote: { netOut: exactOut.toString(), feeBps: SITE.protocol.feeBps,
+            feeTakenOn: feeOnHopInput(req, route) ? 'anchor-hop input' : 'output into a bridge, else input' } }
         : (() => {
             const gross = route.totalOut;
-            const fee = protocolFeeOn(gross);
+            const net = exactNetOut(req.version, gross);
             return {
-              amountOut: (gross - fee).toString(),
+              amountOut: net.toString(),
               grossAmountOut: gross.toString(),
-              quote: { grossOut: gross.toString(), protocolFee: fee.toString(), netOut: (gross - fee).toString(), feeBps: SITE.protocol.feeBps, feeTakenOn: 'output' },
+              quote: { grossOut: gross.toString(), protocolFee: (gross - net).toString(), netOut: net.toString(), feeBps: SITE.protocol.feeBps, feeTakenOn: 'output' },
             };
           })();
       return {
@@ -533,6 +589,8 @@ export function decodeQuote(rawReq: unknown, rawResult: unknown, nowSec = Math.f
       if (userMinOut > minOut) minOut = userMinOut;
       if (deadline <= BigInt(nowSec)) {
         txError = { code: 'deadline_passed', message: 'request.deadline is not in the future — prepare again; no transaction is emitted' };
+      } else if (deadline > BigInt(nowSec + MAX_DEADLINE_SEC)) {
+        txError = { code: 'deadline_too_far', message: `request.deadline is more than ${MAX_DEADLINE_SEC} s ahead — prepare again; no transaction is emitted` };
       } else if (userMinOut === 0n) {
         // The result is caller-supplied and this decode is pure: it cannot tell your node's
         // answer from a forged but self-consistent one, so a minimum derived only from the
@@ -622,7 +680,7 @@ export function decodeQuote(rawReq: unknown, rawResult: unknown, nowSec = Math.f
         },
         route: jsonSafe(pv.route),
         checks,
-        ...(tx ? { tx: withBuilderCode(req.chainId, tx), minOut: minOut!.toString(), deadline: req.deadline, entry, encodedBy } : {}),
+        ...(tx ? { tx: withBuilderCode(req.chainId, tx), minOut: minOut!.toString(), recipient: req.recipient, deadline: req.deadline, entry, encodedBy } : {}),
         ...(txError ? { txError } : {}),
         ...(tx && !req.nativeIn ? {
           approval: {

@@ -30,6 +30,8 @@ export interface FindDeps {
   fetch?: typeof fetch;
 }
 
+/** Longest query, in UTF-16 units: the same bound as the MCP find_token (zod max 64). */
+export const MAX_FIND_QUERY = 64;
 export const STATUS = 'unverified proposals';
 /** Nothing in the answer was measured on chain: the index lookups only (SDK sources 'centralized'). */
 export const MEASURED = 'not measured on-chain';
@@ -65,6 +67,7 @@ export async function handleFindToken(url: URL, deps: FindDeps = { findToken: sd
   if (!isDexLive(chainId)) return fail(400, 'chain_not_live', 'DEX not deployed on this chain yet');
   const query = p.get('query');
   if (query === null || query.trim() === '') return fail(400, 'bad_query', 'query: a name or ticker');
+  if (query.length > MAX_FIND_QUERY) return fail(400, 'bad_query', `query: at most ${MAX_FIND_QUERY} characters`);
 
   try {
     const r = await deps.findToken({ query, chainId, sources: 'centralized', reader: NO_READ, ...(deps.fetch ? { fetch: deps.fetch } : {}) });

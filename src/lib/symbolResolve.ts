@@ -13,6 +13,7 @@
 // =============================================================================
 
 import type { SupportedChainId } from '../config/chains';
+import { readJsonCapped, UPSTREAM_REDIRECT } from './upstream';
 
 /** Dexscreener chain slugs for our supported chains. */
 export const DEX_SLUG: Record<SupportedChainId, string> = {
@@ -85,10 +86,10 @@ export async function resolveSymbolViaDex(
   try {
     const res = await fetch(
       `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(symbol)}`,
-      { signal: ctrl.signal, headers: { accept: 'application/json' } },
+      { signal: ctrl.signal, redirect: UPSTREAM_REDIRECT, headers: { accept: 'application/json' } },
     );
     if (!res.ok) { await res.body?.cancel().catch(() => {}); return undefined; }
-    const body = (await res.json()) as { pairs?: DexPair[] };
+    const body = (await readJsonCapped(res)) as { pairs?: DexPair[] };
     return pickBestPair(body.pairs, DEX_SLUG[chainId], symbol);
   } catch {
     return undefined;

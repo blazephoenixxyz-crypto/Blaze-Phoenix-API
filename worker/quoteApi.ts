@@ -40,21 +40,21 @@ import { BLOCK_TIME_SEC } from '../src/config/blockTime';
 import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
-  prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
-  minOutFor, DEFAULT_SLIPPAGE_BPS,
+  prepareQuote, decodeQuote, exactNetOut, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
+  minOutFor, minAboveQuote, DEFAULT_SLIPPAGE_BPS, MAX_DEADLINE_SEC, MAX_AMOUNT_IN, isZeroAddress,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
 import { withBuilderCode } from '../src/lib/builderCode';
 import { attachUsdOut, decodeUsd, prepareUsd } from './usd';
 import { SITE } from '../src/config/site';
 import { resolveSymbolViaDex, SYMBOLISH, type ResolvedSymbol } from '../src/lib/symbolResolve';
+import { BodyOverCap, readBytesCapped, readJsonCapped, UPSTREAM_REDIRECT } from '../src/lib/upstream';
 
 // ── constants ────────────────────────────────────────────────────────────────
 
 const NATIVE_ETH = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
 const RPC_TIMEOUT_MS = 3_500; // per endpoint
 const MAX_RPCS = 4;           // bounded upstream fan-out per request
-const MAX_DEADLINE_SEC = 3_600;
 
 export const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
@@ -125,6 +125,10 @@ export function resolveTokenParam(
   }
 }
 
+/** Tickers never looked up by name (DexScreener): BZPX until its address is published, and the
+ *  two dollar symbols, of which each chain builds in one; the other is answered with the one to use. */
+const RESERVED_TICKERS: ReadonlySet<string> = new Set(['BZPX', 'USDC', 'USDG']);
+
 /** BZPX is not resolved by ticker anywhere until its address is published. */
 export const BZPX_COMING_SOON = 'BZPX: coming soon — the token address is not published yet; pass a token address';
 
@@ -162,6 +166,8 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
     return err(400, 'bad_token_out',
       `tokenOut: ${unresolvedToken(rawOut, chainId)}`);
   }
+  if (isZeroAddress(tIn)) return err(400, 'bad_token_in', 'tokenIn must not be the zero address');
+  if (isZeroAddress(tOut)) return err(400, 'bad_token_out', 'tokenOut must not be the zero address');
 
   const nativeIn = tIn.toLowerCase() === NATIVE_ETH.toLowerCase();
   const nativeOut = tOut.toLowerCase() === NATIVE_ETH.toLowerCase();
@@ -179,10 +185,11 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   }
   const amountIn = BigInt(rawAmt.trim());
   if (amountIn <= 0n) return err(400, 'bad_amount', 'amountIn must be > 0');
+  if (amountIn > MAX_AMOUNT_IN) return err(400, 'bad_amount', 'amountIn is above 2^128-1, the Router limit');
 
   let recipient: `0x${string}` | undefined;
   const rawRcpt = searchParams.get('recipient');
-  if (rawRcpt) {
+  if (rawRcpt !== null) { // an empty ?recipient= is refused, not read as none
     if (!HEX_ADDR.test(rawRcpt.trim())) return err(400, 'bad_recipient', 'recipient must be a 0x address');
     try { recipient = getAddress(rawRcpt.trim()); } catch { return err(400, 'bad_recipient', 'recipient checksum invalid'); }
     if (/^0x0{40}$/i.test(recipient)) return err(400, 'bad_recipient', 'recipient must not be the zero address');
@@ -266,6 +273,7 @@ async function ethCall(
       const res = await fetch(rpc, {
         method: 'POST',
         signal: ctrl.signal,
+        redirect: UPSTREAM_REDIRECT,
         // Our keyed endpoints (Alchemy/dRPC) are origin-locked to the site
         // domain, so the worker presents the site origin to pass that lock.
         headers: {
@@ -278,7 +286,7 @@ async function ethCall(
         }),
       });
       if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
-      const body = (await res.json()) as {
+      const body = (await readJsonCapped(res)) as {
         result?: `0x${string}`;
         error?: { message?: string; data?: `0x${string}` };
       };
@@ -334,10 +342,12 @@ function json(status: number, body: unknown, cacheSecs = 0, extra?: Record<strin
 //  Every response says what it is: meta.cache = miss | coalesced | hit.
 
 /** Full param fingerprint — the sharing key. Includes recipient/slippage so
- *  only *truly identical* requests ever share anything. */
+ *  only *truly identical* requests ever share anything. nativeIn/nativeOut are
+ *  in it too: in=ETH maps tokenIn to WETH, yet its answer differs from in=WETH. */
 export function quoteCacheKey(p: QuoteParams): string {
   return [
     p.chainId, p.tokenIn.toLowerCase(), p.tokenOut.toLowerCase(), p.amountIn.toString(),
+    p.nativeIn ? 1 : 0, p.nativeOut ? 1 : 0,
     p.exact ? 1 : 0, p.recipient?.toLowerCase() ?? '', p.slippageBps ?? '', p.deadlineSec,
     p.userMinOut?.toString() ?? '', p.version ?? '',
   ].join('|');
@@ -485,7 +495,7 @@ async function resolveUnknownSymbols(searchParams: URLSearchParams): Promise<{
     // Already an address or a built-in symbol → nothing to do. USDC is not looked up by name
     // either: where it is not built in (Robinhood Chain, whose dollar asset is USDG) the caller
     // is told which symbol to use, never handed whatever token goes by that name.
-    if (!raw || resolveTokenParam(raw, chainId) || !SYMBOLISH.test(raw) || raw.toUpperCase() === 'USDC') return;
+    if (!raw || resolveTokenParam(raw, chainId) || !SYMBOLISH.test(raw) || RESERVED_TICKERS.has(raw.toUpperCase())) return;
     const hit = await resolveSymbolCached(chainId, raw);
     if (hit) {
       sp.set(key, hit.address);
@@ -610,10 +620,15 @@ export const MAX_PREPARE_BATCH = 32;
 export async function readJsonBody(request: Request): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
   const len = Number(request.headers.get('content-length') ?? 0);
   if (len > MAX_BODY_BYTES) return { ok: false, code: 'too_large', message: `body over ${MAX_BODY_BYTES} bytes` };
-  let text: string;
-  try { text = await request.text(); } catch { return { ok: false, code: 'bad_json', message: 'unreadable body' }; }
-  if (text.length > MAX_BODY_BYTES) return { ok: false, code: 'too_large', message: `body over ${MAX_BODY_BYTES} bytes` };
-  try { return { ok: true, value: JSON.parse(text) }; } catch { return { ok: false, code: 'bad_json', message: 'body is not valid JSON' }; }
+  // The content-length is the sender's claim (absent when chunked): the bytes are counted as
+  // they arrive, and past the ceiling the stream is cancelled, not buffered to the end.
+  let bytes: Uint8Array;
+  try { bytes = await readBytesCapped(request.body, MAX_BODY_BYTES); } catch (e) {
+    return e instanceof BodyOverCap
+      ? { ok: false, code: 'too_large', message: `body over ${MAX_BODY_BYTES} bytes` }
+      : { ok: false, code: 'bad_json', message: 'unreadable body' };
+  }
+  try { return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) }; } catch { return { ok: false, code: 'bad_json', message: 'body is not valid JSON' }; }
 }
 
 // ── GET /api/quote — the old relay, retired: answers with what to run instead ──
@@ -781,7 +796,8 @@ async function execQuote(p: QuoteParams): Promise<{ status: number; body: Record
         tokenIn: p.tokenIn,
         tokenOut: p.tokenOut,
         amountIn: p.amountIn.toString(),
-        amountOut: exactOut.toString(),
+        // Net of the protocol fee, as on every path: 1.x returns the gross dry-run total.
+        amountOut: exactNetOut(CHAINS[p.chainId].protocolVersion, exactOut).toString(),
         route: jsonSafe(route),
         wrapRequired: p.nativeIn,
         meta: { quotedAt: Date.now(), latencyMs, rpcTried: call.rpcTried, rpc: 'first-party' },
@@ -800,13 +816,16 @@ async function execQuote(p: QuoteParams): Promise<{ status: number; body: Record
     // ERC-20 input only — native ETH
     // needs a WETH wrap first, which is the caller's move).
     let tx: { to: `0x${string}`; data: `0x${string}`; value: '0' } | undefined;
+    let txError: { code: string; message: string } | undefined;
     if (p.recipient && !p.nativeIn && pv.canExecute) {
       // Same rule as the decode: the quote net of slippageBps, never under the on-chain
-      // effectiveMinOut, raised to the caller's userMinOut — it can only raise it.
+      // effectiveMinOut, raised to the caller's userMinOut — it can only raise it, up to what
+      // the quote reaches (minAboveQuote, the decode's producer).
       const floor = minOutFor(pv.netOut, p.slippageBps ?? DEFAULT_SLIPPAGE_BPS, pv.effectiveMinOut);
       const userMinOut = p.userMinOut ?? 0n;
       const minOut = userMinOut > floor ? userMinOut : floor;
-      tx = {
+      txError = minAboveQuote(pv.netOut, floor, userMinOut);
+      if (!txError) tx = {
         to: router,
         data: encodeFunctionData({
           abi: ROUTER_ABI,
@@ -852,6 +871,7 @@ async function execQuote(p: QuoteParams): Promise<{ status: number; body: Record
       route: jsonSafe(pv.route),
       checks,
       ...(tx ? { tx: withBuilderCode(p.chainId, tx) } : {}),
+      ...(txError ? { txError } : {}),
       wrapRequired: p.nativeIn,
       unwrapAfter: p.nativeOut, // out=ETH quotes deliver WETH — unwrap is yours
       executeWith: {
@@ -934,6 +954,7 @@ export async function rpcJson(chainId: SupportedChainId, method: string, params:
       const res = await fetch(rpc, {
         method: 'POST',
         signal: ctrl.signal,
+        redirect: UPSTREAM_REDIRECT,
         headers: {
           'content-type': 'application/json',
           origin: 'https://blazephoenix.xyz',
@@ -942,7 +963,7 @@ export async function rpcJson(chainId: SupportedChainId, method: string, params:
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       });
       if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
-      const body = (await res.json()) as { result?: unknown };
+      const body = (await readJsonCapped(res)) as { result?: unknown };
       if (body.result !== undefined) return body.result;
     } catch { /* next endpoint */ } finally { clearTimeout(timer); }
   }
@@ -977,13 +998,15 @@ async function chainStats(chainId: SupportedChainId) {
   if (!Array.isArray(logs)) return { ...base, ok: false as const };
   const traders = new Set<string>();
   for (const log of logs) if (log.topics?.[1]) traders.add(log.topics[1]);
-  let surplusPayouts = 0;
+  // null when the surplus logs were not read (or a log cannot be read): an unread count is not 0.
+  let surplusPayouts: number | null = null;
   if (Array.isArray(surplusLogs)) {
     if (!v2) surplusPayouts = surplusLogs.length;
     else {
+      surplusPayouts = 0;
       for (const l of surplusLogs) {
         const d = l.data ?? '';
-        if (d.length < 2 + 64 * 2) continue;
+        if (d.length < 2 + 64 * 2) { surplusPayouts = null; break; }
         const quoted = BigInt(`0x${d.slice(2, 66)}`);
         const realized = BigInt(`0x${d.slice(66, 130)}`);
         if (realized > quoted) surplusPayouts++;
@@ -1022,7 +1045,7 @@ export async function handleTape(url: URL): Promise<Response> {
   if (hit) return json(200, hit, 60);
   const c = CHAINS[chainId];
   const tip = hexQuantity(await rpcJson(chainId, 'eth_blockNumber', []));
-  if (tip === null) return json(502, { ok: false, error: 'rpc unreachable' });
+  if (tip === null) return json(502, { ok: false, code: 'rpc_unreachable', error: 'rpc unreachable' });
   const span = STATS_SPAN[chainId];
   const swaps: { txHash: string; user: string; tokenIn: string; tokenOut: string; amountIn: string; amountOut: string; legs: number; blockNumber: string }[] = [];
   let to = tip;
@@ -1122,7 +1145,12 @@ export async function handleStats(): Promise<Response> {
     coverage: chains.length ? Number((chainsOk / chains.length).toFixed(2)) : 0,
     measured: chainsOk > 0,
     totalFills: chains.reduce((n, ch) => n + (ch.ok ? ch.fills : 0), 0),
-    totalSurplusPayouts: chains.reduce((n, ch) => n + (ch.ok ? (ch as { surplusPayouts?: number }).surplusPayouts ?? 0 : 0), 0),
+    // null when a chain that answered did not read its surplus: a sum missing a term is not a total.
+    totalSurplusPayouts: chains.reduce<number | null>((n, ch) => {
+      if (!ch.ok || n === null) return n;
+      const s = (ch as { surplusPayouts: number | null }).surplusPayouts;
+      return s === null ? null : n + s;
+    }, 0),
     chains,
   };
   await edgePut(CACHE_KEY, body, 300);

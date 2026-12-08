@@ -1,7 +1,7 @@
 // Checks that need no network, no key and no build: source checks, then the worker modules
 // themselves, transpiled in-process by the TypeScript compiler from devDependencies.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -81,7 +81,7 @@ try {
   const { DEPLOYMENTS } = await load('src/config/deployments.ts');
   const { QUOTER_ABI, ROUTER_ABI } = await load('src/abis/blaze.ts');
   const { decodeQuote } = await load('worker/codec.ts');
-  const { resolveTokenParam, parseQuoteParams, prepareFromParams, handleQuoteFirstParty, BZPX_COMING_SOON,
+  const { resolveTokenParam, parseQuoteParams, quoteCacheKey, prepareFromParams, handleQuoteFirstParty, BZPX_COMING_SOON,
     handleManifest, handleDeployments, handleDiscovery, handleHealth, handleDecode, parseBatchBody } = await load('worker/quoteApi.ts');
   const { handleBadge, handleSolvencyReport, SOLVENCY_COMING_SOON } = await load('worker/solvency.ts');
   const { handleOpenapi } = await load('worker/openapi.ts');
@@ -278,6 +278,23 @@ try {
   const mAbove = decodeTx(2_300_000_000n);
   check('calldata: userMinOut above netOut less slippage -> tx minOut is userMinOut',
     mAbove.ok && mAbove.body.tx !== undefined && mAbove.body.minOut === '2300000000');
+  // The decode's min_above_quote is the Quoter's own: previewPlanWithMinOut carries userMinOut into
+  // effectiveMinOut, so a userMinOut above netOut is an answer that cannot execute (no tx), and an
+  // "executable" one under its own minimum is not the Quoter's answer (422).
+  // mutant: drop the "executable below its own minimum" check -> the forged answer gets a tx
+  {
+    const umo = 2_310_265_268n; // netOut + 1
+    const r = txReq(50, umo);
+    const pvNo = { ...preview(live, pack(live, down), umo), canExecute: false };
+    const pvYes = { ...pvNo, canExecute: true };
+    const enc = (pv) => encodeFunctionResult({ abi: QUOTER_ABI, functionName: r.fn, result: [pv, pv.route, false] });
+    const no = decodeQuote(r, enc(pvNo), NOW);
+    const yes = decodeQuote(r, enc(pvYes), NOW);
+    check('calldata: decode, userMinOut = netOut + 1 -> the Quoter says not executable, no tx',
+      pvNo.netOut === umo - 1n && no.ok && no.body.tx === undefined && no.body.txError?.code === 'not_executable');
+    check('calldata: decode, userMinOut = netOut + 1 forged executable -> 422, no tx',
+      !yes.ok && yes.code === 'result_mismatch' && /below its own minimum/.test(yes.message));
+  }
   const mBelow = decodeTx(2_290_000_000n);
   check('calldata: userMinOut below netOut less slippage -> tx minOut is netOut less slippage',
     mBelow.ok && mBelow.body.tx !== undefined && mBelow.body.minOut === netMinusSlip.toString());
@@ -287,12 +304,44 @@ try {
   const xTx = decodeQuote({ ...req1, fn: 'previewPlanExact', userMinOut: '2290000000', recipient: rcpt, slippageBps: 50, deadline: String(NOW + 120) },
     encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, live.totalOut] }), NOW);
   check('calldata: exact mode with a recipient and userMinOut emits no tx', xTx.ok && xTx.body.mode === 'exact' && xTx.body.tx === undefined);
+  // Deadline window: decode emits calldata only for now < deadline <= now + 3600, the window
+  // prepare allows (deadlineSec 10-3600) and the one the Hermes plugin enforces (bp.py:573).
+  {
+    const decodeAt = (dl, now = NOW) => {
+      const r = { ...txReq(50, 2_300_000_000n), deadline: String(dl) };
+      const pv = preview(live, pack(live, down), 2_300_000_000n);
+      return decodeQuote(r, encodeFunctionResult({ abi: QUOTER_ABI, functionName: r.fn, result: [pv, pv.route, false] }), now);
+    };
+    const emits = (d) => d.ok && d.body.tx !== undefined && d.body.txError === undefined;
+    const refuses = (d, code) => d.ok && d.body.tx === undefined && d.body.minOut === undefined && d.body.txError?.code === code;
+    // mutant: ceiling made exclusive (deadline >= now + 3600 refused) -> the widest deadline prepare hands out is refused
+    check('deadline: now + 3600 (the widest prepare emits) -> tx', emits(decodeAt(NOW + 3_600)));
+    check('deadline: now + 1 -> tx', emits(decodeAt(NOW + 1)));
+    // mutant: no ceiling in decode -> calldata valid for years is emitted
+    check('deadline: now + 3601 -> no tx, txError deadline_too_far', refuses(decodeAt(NOW + 3_601), 'deadline_too_far'));
+    check('deadline: 2^256-1 -> no tx, txError deadline_too_far', refuses(decodeAt((1n << 256n) - 1n), 'deadline_too_far'));
+    // mutant: floor made inclusive (deadline >= now accepted) -> an expiring deadline is emitted
+    check('deadline: now and now - 1 -> no tx, txError deadline_passed',
+      refuses(decodeAt(NOW), 'deadline_passed') && refuses(decodeAt(NOW - 1), 'deadline_passed'));
+    // mutant: the MCP decode_quote stops going through decodeQuote's window -> red
+    const { callTool: mcpDl } = await load('worker/mcp.ts');
+    const pvM = preview(live, pack(live, down), 2_300_000_000n);
+    const viaMcp = mcpDl('decode_quote', { request: { ...txReq(50, 2_300_000_000n), deadline: String(Math.floor(Date.now() / 1000) + 3_600 + 600) },
+      result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanWithMinOut', result: [pvM, pvM.route, false] }) });
+    check('deadline: MCP decode_quote refuses a deadline beyond now + 3600 the same way',
+      !viaMcp.isError && viaMcp.body.tx === undefined && viaMcp.body.txError?.code === 'deadline_too_far');
+  }
   // Base Builder Code (ERC-8021): the Router call on Base ends with the suffix; the swap
   // arguments decode unchanged in front of it; no other chain carries it.
   const SUFFIX = '62635f72723766756131620b0080218021802180218021802180218021';
   check('builder code: the decoded tx on Base ends with the ERC-8021 suffix', mAbove.body.tx.data.endsWith(SUFFIX));
   check('builder code: the swap arguments decode unchanged in front of the suffix',
     decodeFunctionData({ abi: ROUTER_ABI, data: mAbove.body.tx.data }).args[2] === 2_300_000_000n);
+  // mutant: drop recipient from the tx spread in decodeQuote -> the body hides who the calldata pays (5874)
+  check('calldata: a decoded tx comes with the recipient it pays, the one in its calldata',
+    mAbove.body.recipient?.toLowerCase() === rcpt.toLowerCase()
+    && decodeFunctionData({ abi: ROUTER_ABI, data: mAbove.body.tx.data }).args[3] === mAbove.body.recipient
+    && noUmo.body.recipient === undefined);
   {
     const { withBuilderCode } = await load('src/lib/builderCode.ts');
     const t = { to: rcpt, data: '0xabcd', value: '0' };
@@ -306,12 +355,12 @@ try {
   {
     const USER = '0x00000000000000000000000000000000000000b0';
     const FLOOR = honest.netOut - (honest.netOut * 50n) / BPS;
-    const fpAt = async (qs) => {
+    const fpAt = async (qs, pv = honest) => {
       let rpcCalls = 0;
       globalThis.fetch = async () => {
         rpcCalls++;
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1,
-          result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [honest, live, false] }) }), { status: 200 });
+          result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [pv, live, false] }) }), { status: 200 });
       };
       try {
         const b = await (await handleQuoteFirstParty(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=${ONE}${qs}`))).json();
@@ -333,8 +382,39 @@ try {
     check('first-party quote: userMinOut = floor + 1 -> signs userMinOut (the caller\'s minimum is kept)',
       (await fpAt(`${fpR}&userMinOut=${FLOOR + 1n}`)).min === FLOOR + 1n);
     check('first-party quote: slippageBps=0 -> signs netOut', (await fpAt(`${fpR}&slippageBps=0`)).min === honest.netOut);
+    // The first-party exact quote on 1.x: the Quoter returns the gross dry-run total; amountOut is net
+    // of the fee, as on the decode (one producer, exactNetOut).
+    // mutant: amountOut: exactOut.toString() in execQuote -> the 1.x gross total is published as net
+    {
+      globalThis.fetch = async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1,
+        result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, live.totalOut] }) }), { status: 200 });
+      try {
+        const bx = await (await handleQuoteFirstParty(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=${ONE}&exact=1`))).json();
+        const dx = decodeQuote({ ...req1, fn: 'previewPlanExact' },
+          encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, live.totalOut] }));
+        check('first-party exact 1.x: amountOut is the gross total less the fee, the decode\'s own figure',
+          bx.ok === true && bx.mode === 'exact' && bx.amountOut === (T - feeOf(T, up)).toString() && dx.ok && bx.amountOut === dx.body.amountOut);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    }
     check('first-party quote: slippageBps=200 -> signs effectiveMinOut (never under it)',
       (await fpAt(`${fpR}&slippageBps=200`)).min === honest.effectiveMinOut);
+    // A userMinOut the quote does not reach (SDK min_above_exact, ceiling = the preview's netOut:
+    // the first-party path calls previewPlan, which never sees userMinOut) emits no tx.
+    // mutant: ceiling netOut + 1 (or no gate) -> netOut + 1 is signed
+    const above = await fpAt(`${fpR}&userMinOut=${honest.netOut + 1n}`);
+    check('first-party quote: userMinOut = netOut + 1 -> no tx, txError min_above_quote',
+      above.b.ok === true && above.b.tx === undefined && above.b.txError?.code === 'min_above_quote');
+    // mutant: userMinOut >= netOut refused -> the quote's own netOut is not signed
+    check('first-party quote: userMinOut = netOut -> signs netOut (the ceiling is inclusive)',
+      (await fpAt(`${fpR}&userMinOut=${honest.netOut}`)).min === honest.netOut);
+    // A faulty node: an executable preview whose effectiveMinOut sits above its netOut. The floor the
+    // site signs is that effectiveMinOut; a userMinOut between netOut and it is not above the floor.
+    // mutant: drop the floor clause -> refused
+    const odd = { ...honest, effectiveMinOut: honest.netOut + 10n };
+    check('first-party quote: userMinOut above netOut but not above the floor -> signs the floor',
+      (await fpAt(`${fpR}&userMinOut=${honest.netOut + 5n}`, odd)).min === honest.netOut + 10n);
   }
 
   // 2.x, with the registry holding a Base 2.0.0 set for these checks: the fee and the buffer
@@ -356,15 +436,87 @@ try {
     };
     const req2 = { ...req1, version: '2.0.0', tokenOut: AERO };
     const after = X - feeOf(X, up);
-    check('preview 2.x: the fee charged once -> decodes', decode(preview(two, pack(two, up)), req2).ok);
-    check('preview 2.x: the fee charged on every hop -> decodes', decode(preview(two, pack(two, up, 2)), req2).ok);
+    // The charge count is the Quoter's own answer in the result: bridgeUsed names the anchor hop's
+    // input (one charge), or is zero when no hop's input is a bridge (every hop pays).
+    // mutant: accept either count again ([feeCharged(1), feeCharged(n)]) -> the two refusals below decode
+    const anchored = (scalars) => ({ ...preview(two, scalars), bridgeUsed: base.usdc });
+    check('preview 2.x: anchored on a bridge, the fee charged once -> decodes', decode(anchored(pack(two, up)), req2).ok);
+    check('preview 2.x: no bridge, the fee charged on every hop -> decodes', decode(preview(two, pack(two, up, 2)), req2).ok);
+    check('preview 2.x: anchored on a bridge, the fee charged on every hop -> result_mismatch',
+      refused(anchored(pack(two, up, 2)), /protocolFee/, req2));
+    check('preview 2.x: no bridge, the fee charged once -> result_mismatch', refused(preview(two, pack(two, up)), /protocolFee/, req2));
     check('preview 2.x: a buffer at the 10 bps cap -> decodes',
-      decode(preview(two, { ...pack(two, up), safetyBuffer: up(after * 10n), netOut: after - up(after * 10n) }), req2).ok);
+      decode(anchored({ ...pack(two, up), safetyBuffer: up(after * 10n), netOut: after - up(after * 10n) }), req2).ok);
     check('preview 2.x: no fee -> result_mismatch', refused(preview(two, derive(X, 0n, two, up)), /protocolFee/, req2));
     check('preview 2.x: a buffer above the 10 bps cap -> result_mismatch',
-      refused(preview(two, { ...pack(two, up), safetyBuffer: up(after * 11n), netOut: after - up(after * 11n) }), /safetyBuffer/, req2));
+      refused(anchored({ ...pack(two, up), safetyBuffer: up(after * 11n), netOut: after - up(after * 11n) }), /safetyBuffer/, req2));
     check('preview 2.x: a buffer under the legs\' share -> result_mismatch',
-      refused(preview(two, { ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
+      refused(anchored({ ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
+    // Exact, 2.x single hop. The Router takes the fee off the OUTPUT only on a direct route into a
+    // bridge; otherwise it takes it off the INPUT and the venue prices the rest, which on a concave
+    // curve pays more than the total less the fee. The route keeps the gross total either way and
+    // exactOut is the Quoter's net. Accepted: (total less the fee less one fee, total]; amountOut is
+    // exactOut itself, with no gross/fee breakdown the decode cannot know.
+    // mutant: ceiling back to `want` (the total less the fee) -> an input-charged hop is refused
+    // mutant: publish gross - fee on a 2.x single hop -> amountOut is not exactOut
+    {
+      const reqX2 = { ...req1, version: '2.0.0', fn: 'previewPlanExact' };
+      const exact2 = (out) => decodeQuote(reqX2,
+        encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, out] }));
+      const want = T - feeOf(T, up);
+      const okAt = (out) => { const d = exact2(out); return d.ok && d.body.amountOut === out.toString() && d.body.grossAmountOut === undefined; };
+      check('exact 2.x single hop: output-charged (total less the fee) -> decodes, amountOut = exactOut', okAt(want));
+      check('exact 2.x single hop: a few wei under the total less the fee -> decodes, amountOut = exactOut (not gross - fee)', okAt(want - 3n));
+      check('exact 2.x single hop: input-charged, one wei above the total less the fee -> decodes', okAt(want + 1n));
+      check('exact 2.x single hop: input-charged, at the gross total -> decodes', okAt(T));
+      check('exact 2.x single hop: one wei above the gross total -> result_mismatch',
+        (() => { const d = exact2(T + 1n); return !d.ok && d.code === 'result_mismatch' && /exactOut/.test(d.message); })());
+      check('exact 2.x single hop: a whole extra fee under the total less the fee -> result_mismatch',
+        (() => { const d = exact2(want - feeOf(want, up)); return !d.ok && d.code === 'result_mismatch'; })());
+    }
+    // Hop continuity on the preview (5178, 7436, 8029). The Solver builds hop i on hop i-1's gross
+    // output and reports what it committed (`_buildHop`: committedIn, at most that output), so a
+    // preview hop may spend less than the hop before it delivered, never more: neither its
+    // amountIn nor the sum of its legs (the Router's spend cap is the legs' sum).
+    const chained = (hopIn, legIn) => ({ ...two, hops: [two.hops[0], { ...two.hops[1], amountIn: hopIn, legs: [leg(6, legIn, X)] }] });
+    const req1x = { ...req1, tokenOut: AERO };
+    for (const [v, rq, round] of [['1.x', req1x, down], ['2.x', req2, up]]) {
+      // 2.x: the route is anchored on a bridge (hop 1's input, USDC), so the Router charges the fee once,
+      // the frame pack() builds; with bridgeUsed zero every hop pays and the fee check would refuse first.
+      const anchor = (p) => (v === '2.x' ? { ...p, bridgeUsed: base.usdc } : p);
+      const pv = (hopIn, legIn) => { const r = chained(hopIn, legIn); return anchor(preview(r, pack(r, round))); };
+      const over = (hopIn, legIn) => refused(pv(hopIn, legIn), /hop 1 spends more than hop 0 delivers/, rq);
+      // mutant: drop the chain check in previewMismatches -> hop 1 spends twice what hop 0 delivered and decodes
+      check(`preview ${v}: hop 1 spending 2x hop 0's output (amountIn and legs) -> result_mismatch`, over(2n * T, 2n * T));
+      // mutant: bound the chain at prev + 1 -> one wei over decodes
+      check(`preview ${v}: hop 1 spending hop 0's output + 1 wei -> result_mismatch`, over(T + 1n, T + 1n));
+      // mutant: check hop.amountIn only, not the legs -> legs summing over hop 0's output decode
+      check(`preview ${v}: hop 1 amountIn = hop 0's output but its legs sum 1 wei over -> result_mismatch`, over(T, T + 1n));
+      // mutant: check the legs only, not hop.amountIn -> a hop amountIn over hop 0's output decodes
+      check(`preview ${v}: hop 1 amountIn 1 wei over hop 0's output, legs within -> result_mismatch`, over(T + 1n, T));
+      // mutant: refuse at >= (spend == output) -> the honest chain is refused
+      check(`preview ${v}: hop 1 spending exactly hop 0's output -> decodes`, decode(pv(T, T), rq).ok);
+      // mutant: require equality (the exact pass's chain) -> a committed input under the output is refused
+      check(`preview ${v}: hop 1 committing 1 wei under hop 0's output -> decodes`, decode(pv(T - 1n, T - 1n), rq).ok);
+      check(`preview ${v}: hop 1 committing hop 0's output less the fee -> decodes`,
+        decode(pv(T - feeOf(T, up), T - feeOf(T, up)), rq).ok);
+      // mutant: walk hop 1 only -> a third hop spending 1 wei over hop 1's output decodes
+      const OUT3 = '0x00000000000000000000000000000000000000d1';
+      const Y = 987_654_321n;
+      const three = (hopIn) => {
+        const r = { ...two, totalOut: Y, singleOut: Y, singleOutFloor: (Y * 99n) / 100n,
+          hops: [...two.hops, { tokenIn: AERO, tokenOut: OUT3, amountIn: hopIn, expectedOut: Y, legs: [leg(7, hopIn, Y)] }] };
+        return anchor(preview(r, pack(r, round)));
+      };
+      check(`preview ${v}: three hops, hop 2 spending hop 1's output + 1 wei -> result_mismatch, exactly it -> decodes`,
+        refused(three(X + 1n), /hop 2 spends more than hop 1 delivers/, { ...rq, tokenOut: OUT3 }) && decode(three(X), { ...rq, tokenOut: OUT3 }).ok);
+      // mutant: skip the chain check on a 2.x route with no bridge -> a 2.x every-hop-fee preview spending 1 wei over decodes
+      if (v === '2.x') {
+        const z = (hopIn, legIn) => { const r = chained(hopIn, legIn); return preview(r, pack(r, round, 2)); };
+        check('preview 2.x no bridge (fee on every hop): hop 1 over by 1 wei -> result_mismatch, exactly -> decodes',
+          refused(z(T + 1n, T + 1n), /hop 1 spends more than hop 0 delivers/, rq) && decode(z(T, T), rq).ok);
+      }
+    }
   } finally {
     Object.assign(set2, saved);
   }
@@ -382,6 +534,31 @@ try {
     const bb = parseBatchBody({ requests: [{ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000', exact: true }] });
     const bq = bb.ok ? parseQuoteParams(bb.items[0]) : bb;
     check('input: batch item with exact: true -> exact mode', bq.ok && bq.params.exact === true);
+  }
+  // ── Quote cache key: in=ETH and in=WETH quote the same pair (ETH maps to WETH) but answer
+  //    differently (wrapRequired / unwrapAfter / note), so they must never share a cache entry. ──
+  {
+    const qs = 'chain=base&amountIn=1000000000000000000';
+    const key = (q) => { const r = parseQuoteParams(new URLSearchParams(`${qs}&${q}`)); return r.ok ? quoteCacheKey(r.params) : `!${r.code}`; };
+    // mutant: nativeIn left out of quoteCacheKey -> in=ETH is served the in=WETH answer (no wrapRequired)
+    check('cache key: in=ETH and in=WETH (same pair after the WETH mapping) get different keys',
+      !key('in=ETH&out=USDC').startsWith('!') && key('in=ETH&out=USDC') !== key('in=WETH&out=USDC'));
+    // mutant: nativeOut left out of quoteCacheKey -> out=ETH is served the out=WETH answer (no unwrapAfter)
+    check('cache key: out=ETH and out=WETH (same pair after the WETH mapping) get different keys',
+      !key('in=USDC&out=ETH').startsWith('!') && key('in=USDC&out=ETH') !== key('in=USDC&out=WETH'));
+    // mutant: a per-call nonce in the key -> identical requests stop coalescing
+    check('cache key: two parses of the identical request share one key',
+      key('in=ETH&out=USDC') === key('in=ETH&out=USDC'));
+    // Every QuoteParams field is part of the fingerprint: changing any one of them changes the key.
+    const full = parseQuoteParams(new URLSearchParams(`${qs}&in=ETH&out=USDC&exact=1&slippageBps=50&deadlineSec=300`
+      + '&userMinOut=7&version=2&recipient=0x1111111111111111111111111111111111111111'));
+    const bump = (v) => typeof v === 'boolean' ? !v : typeof v === 'bigint' ? v + 1n : typeof v === 'number' ? v + 1
+      : /^0x[0-9a-fA-F]{40}$/.test(v) ? `0x${v.slice(2, 41)}${v[41].toLowerCase() === 'f' ? '0' : 'f'}` : `${v}.0`;
+    const fields = full.ok ? Object.keys(full.params) : [];
+    const blind = fields.filter((f) => quoteCacheKey({ ...full.params, [f]: bump(full.params[f]) }) === quoteCacheKey(full.params));
+    // mutant: any QuoteParams field left out of quoteCacheKey -> named here
+    check(`cache key: every one of the ${fields.length} QuoteParams fields changes the key${blind.length ? ` (blind to: ${blind.join(', ')})` : ''}`,
+      fields.length === 12 && blind.length === 0);
   }
   // ── Input validation: request.chainId in decode is an integer number or a decimal string. ──
   {
@@ -445,6 +622,113 @@ try {
         await run(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
       // mutant: drop the body cancel before returning undefined in resolveSymbolViaDex
       check('upstream: resolveSymbolViaDex cancels the body of a non-2xx DexScreener answer', await run(() => resolveSymbolViaDex(8453, 'PEPE')));
+      // mutant: drop the body cancel on !res.ok in verify.ts rpcJson -> each refused endpoint's body stays open
+      const { handleVerify: hv } = await load('worker/verify.ts');
+      const vf = JSON.stringify({ facts: [{ id: 'f1', claim: 'c', proof: "cast call 0x1111111111111111111111111111111111111111 'totalSupply()(uint256)' --rpc-url https://mainnet.base.org" }] });
+      check('upstream: /api/verify cancels the body of every non-2xx RPC answer it skips',
+        await run(() => hv(new URL('https://blazephoenix.xyz/api/verify?fact=f1'), { ASSETS: { fetch: async () => new Response(vf, { status: 200 }) } })));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    // The deploy hook's answer is reported by its status alone: the body is never read (any size, any text) and is cancelled.
+    {
+      const { default: worker } = await load('worker/index.ts');
+      const realLog = console.log;
+      const realError = console.error;
+      const hook = async (status) => {
+        let pulled = 0;
+        let shut = 0;
+        const lines = [];
+        globalThis.fetch = async () => new Response(new ReadableStream({
+          pull(c) { pulled++; c.enqueue(new TextEncoder().encode('HOOKBODY-91c')); c.close(); },
+          cancel() { shut++; },
+        }, { highWaterMark: 0 }), { status });
+        console.log = (...a) => { lines.push(a.join(' ')); };
+        console.error = (...a) => { lines.push(`error: ${a.join(' ')}`); };
+        const pending = [];
+        try {
+          await worker.scheduled({ cron: '0 */6 * * *', scheduledTime: 0 }, { DEPLOY_HOOK_URL: 'https://hook.invalid/x' }, { waitUntil(p) { pending.push(p); } });
+          await Promise.all(pending);
+        } finally {
+          globalThis.fetch = realFetch;
+          console.log = realLog;
+          console.error = realError;
+        }
+        return { lines, pulled, shut };
+      };
+      const bad = await hook(500);
+      const ok = await hook(200);
+      // mutant: restore `await r.text()` in the deploy hook log -> the body is read and logged
+      check('upstream: a non-2xx deploy hook answer is logged by its status alone, its body never read',
+        bad.lines.length === 1 && bad.lines[0] === 'deploy hook -> 500' && bad.pulled === 0);
+      // mutant: drop `r.body?.cancel()` in the deploy hook -> the answer's body stays open
+      check('upstream: the deploy hook cancels the body of its answer, 2xx or not',
+        bad.shut === 1 && ok.shut === 1 && ok.pulled === 0 && ok.lines.length === 1 && ok.lines[0] === 'deploy hook -> 200 queued');
+    }
+  }
+  // ── Upstream calls: an answer is read with a byte ceiling (4,000,000 B, as the Hermes plugin), and
+  //    a redirect is never followed. Past the ceiling the stream is cancelled and the caller moves on. ──
+  {
+    const { readJsonCapped, MAX_UPSTREAM_BYTES } = await load('src/lib/upstream.ts');
+    const { rpcJson: rpcJ, handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
+    const { resolveSymbolViaDex } = await load('src/lib/symbolResolve.ts');
+    const { handleVerify } = await load('worker/verify.ts');
+    const enc = new TextEncoder();
+    const bytesStream = (parts, onCancel = () => {}) => new ReadableStream({
+      pull(c) { const p = parts.shift(); if (p === undefined) c.close(); else c.enqueue(p); }, cancel: onCancel });
+    const capped = async (text, cap, split = 1) => {
+      const b = enc.encode(text); const parts = []; for (let i = 0; i < b.length; i += split) parts.push(b.slice(i, i + split));
+      let cancelled = false;
+      try { return { v: await readJsonCapped(new Response(bytesStream(parts, () => { cancelled = true; })), cap), cancelled }; }
+      catch { return { threw: true, cancelled }; }
+    };
+    check('upstream cap: the ceiling is 4,000,000 bytes', MAX_UPSTREAM_BYTES === 4_000_000);
+    // mutant: ceiling off by one (size > cap + 1) -> a body one byte over parses
+    const atCap = await capped('"abcdef"', 8);
+    const overCap = await capped('"abcdefg"', 8);
+    check('upstream cap: a body of exactly the ceiling parses', atCap.v === 'abcdef');
+    // mutant: drop the reader cancel past the ceiling -> the stream is left open
+    check('upstream cap: one byte over the ceiling throws and cancels the stream', overCap.threw === true && overCap.cancelled === true);
+    // mutant: count characters instead of bytes -> "éé" (4 chars, 6 bytes) passes a 5-byte ceiling. The body
+    // arrives as one chunk too: split byte by byte, a per-chunk character count equals the byte count.
+    const bySplit = [];
+    for (const split of [1, Infinity]) bySplit.push((await capped('"éé"', 5, split)).threw === true && (await capped('"éé"', 6, split)).v === 'éé');
+    check('upstream cap: the ceiling counts bytes, not characters', bySplit.length === 2 && bySplit.every(Boolean));
+
+    // Every upstream reader in the worker: an answer that streams past the ceiling is cut there.
+    const realFetch = globalThis.fetch;
+    const CHUNK = 65_536; // the stream pulls one chunk ahead of the reader, so a capped read pulls at most cap + 2 chunks
+    let sent = 0, cancelled = 0, maxPulled = 0;
+    const redirects = new Set();
+    const endless = () => { let pulled = 0; return new ReadableStream({
+      pull(c) {
+        if (pulled > MAX_UPSTREAM_BYTES + 16 * CHUNK) { c.close(); return; } // the test's own stop: a reader with no ceiling ends here
+        pulled += CHUNK; maxPulled = Math.max(maxPulled, pulled); c.enqueue(new Uint8Array(CHUNK).fill(32));
+      },
+      cancel() { cancelled++; } }); };
+    globalThis.fetch = async (_u, init) => { sent++; redirects.add(init?.redirect); return new Response(endless(), { status: 200 }); };
+    const cut = async (f) => { sent = 0; cancelled = 0; maxPulled = 0; try { await f(); } catch { /* counted below */ }
+      return sent > 0 && cancelled === sent && maxPulled <= MAX_UPSTREAM_BYTES + 2 * CHUNK; };
+    const facts = JSON.stringify({ facts: [{ id: 'f1', claim: 'c', proof: "cast call 0x1111111111111111111111111111111111111111 'totalSupply()(uint256)' --rpc-url https://mainnet.base.org" }] });
+    const assets = (body) => ({ ASSETS: { fetch: async () => new Response(body, { status: 200 }) } });
+    try {
+      // mutant: rpcJson back on res.json() -> the whole stream is read
+      check('upstream cap: rpcJson stops each endpoint\'s answer at the ceiling and cancels it', await cut(() => rpcJ(8453, 'eth_blockNumber', [])));
+      // mutant: ethCall back on res.json() -> the whole stream is read
+      check('upstream cap: the first-party quote stops each eth_call answer at the ceiling and cancels it',
+        await cut(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
+      // mutant: resolveSymbolViaDex back on res.json()
+      check('upstream cap: resolveSymbolViaDex stops a DexScreener answer at the ceiling and cancels it', await cut(() => resolveSymbolViaDex(8453, 'PEPE')));
+      // mutant: verify.ts rpcJson back on res.json()
+      check('upstream cap: /api/verify stops each RPC answer at the ceiling and cancels it',
+        await cut(() => handleVerify(new URL('https://blazephoenix.xyz/api/verify?fact=f1'), assets(facts))));
+      // mutant: facts.json back on factsRes.json(), or the over-ceiling throw left uncaught
+      const factsCut = await (async () => { cancelled = 0; maxPulled = 0; try { return await handleVerify(new URL('https://blazephoenix.xyz/api/verify'), assets(endless())); } catch { return null; } })();
+      check('upstream cap: /api/verify answers 500 facts_unreadable for a facts.json past the ceiling, stream cancelled',
+        factsCut?.status === 500 && (await factsCut.json()).code === 'facts_unreadable' && cancelled === 1 && maxPulled <= MAX_UPSTREAM_BYTES + 2 * CHUNK);
+      // mutant: any upstream fetch without redirect: 'manual' -> a 3xx is followed to wherever it points
+      check('upstream: every upstream fetch above sets redirect: \'manual\' (never follows a 3xx)',
+        redirects.size === 1 && redirects.has('manual'));
     } finally {
       globalThis.fetch = realFetch;
     }
@@ -475,6 +759,93 @@ try {
       check('rpc: /api/stats with eth_blockNumber 0x10 -> chains scanned', Array.isArray(goodStats) && goodStats.some((c) => c.ok === true));
     } finally {
       globalThis.fetch = realFetch;
+    }
+  }
+  // ── Honesty: a count that was not read is null, never 0 (5633); every JSON refusal carries its code (5685). ──
+  {
+    const { toEventSelector } = await import('viem');
+    const { handleStats, handleTape } = await load('worker/quoteApi.ts');
+    const SWAP = toEventSelector('Swap(address,address,address,uint256,uint256,uint256)');
+    const rpc = (result) => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { status: 200 });
+    const realFetch = globalThis.fetch;
+    let surplusAnswer;
+    let tipAnswer = '0x10';
+    globalThis.fetch = async (_url, init) => {
+      const { method, params } = JSON.parse(init?.body ?? '{}');
+      if (method === 'eth_blockNumber') return rpc(tipAnswer);
+      if (params?.[0]?.topics?.[0] === SWAP) return rpc([]);
+      return new Response(JSON.stringify(surplusAnswer), { status: 200 });
+    };
+    const base8453 = CHAINS[8453];
+    const savedVersion = base8453.protocolVersion;
+    try {
+      const stats = async (ans) => { surplusAnswer = ans; return (await handleStats()).json(); };
+      const answered = (b) => b.chains.filter((c) => c.ok);
+      const unread = await stats({ jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'query returned more than 10000 results' } });
+      // mutant: surplusPayouts starts at 0 -> a surplus that was never read reads as zero payouts
+      check('stats: surplus logs not read -> surplusPayouts null on every chain that answered, totalSurplusPayouts null',
+        answered(unread).length > 0 && answered(unread).every((c) => c.surplusPayouts === null) && unread.totalSurplusPayouts === null);
+      const none = await stats({ jsonrpc: '2.0', id: 1, result: [] });
+      // mutant: the total skips a null term (?? 0) -> covered above; mutant: null on an empty read -> red here
+      check('stats: surplus logs read and empty -> surplusPayouts 0, totalSurplusPayouts 0',
+        answered(none).length > 0 && answered(none).every((c) => c.surplusPayouts === 0) && none.totalSurplusPayouts === 0);
+      base8453.protocolVersion = '2.0.0';
+      const word = (x) => x.toString(16).padStart(64, '0');
+      const beat = { data: `0x${word(100n)}${word(101n)}` };
+      const v2read = await stats({ jsonrpc: '2.0', id: 1, result: [beat, { data: `0x${word(100n)}${word(100n)}` }] });
+      check('stats 2.x: ExecutionProof realized > quoted counts one payout, realized = quoted none',
+        v2read.chains.find((c) => c.chainId === 8453)?.surplusPayouts === 1);
+      // mutant: skip a log whose data is too short (continue) -> an unreadable proof counts as no payout
+      const v2short = await stats({ jsonrpc: '2.0', id: 1, result: [beat, { data: `0x${word(100n)}` }] });
+      check('stats 2.x: an ExecutionProof whose data cannot be read -> surplusPayouts null, totalSurplusPayouts null',
+        v2short.chains.find((c) => c.chainId === 8453)?.surplusPayouts === null && v2short.totalSurplusPayouts === null);
+      base8453.protocolVersion = savedVersion;
+      tipAnswer = null;
+      const tape = await handleTape(new URL('https://blazephoenix.xyz/api/tape?chain=base'));
+      // mutant: drop code from the tape's rpc-unreachable answer
+      check('tape: tip unreadable -> 502 with code rpc_unreachable', tape.status === 502 && (await tape.json()).code === 'rpc_unreachable');
+    } finally {
+      base8453.protocolVersion = savedVersion;
+      globalThis.fetch = realFetch;
+    }
+    const { default: worker } = await load('worker/index.ts');
+    const at = async (path, method) => {
+      const r = await worker.fetch(new Request(`https://blazephoenix.xyz${path}`, { method, ...(method === 'POST' ? { body: '{}' } : {}) }), {}, { waitUntil() {} });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    const refusals = [await at('/api/quote/batch', 'GET'), await at('/api/quote/decode', 'GET'), await at('/api/quote', 'POST'), await at('/mcp', 'GET')];
+    // mutant: drop code from any 405 (index.ts postOnly, index.ts GET-only, mcp.ts) -> red
+    check('405: POST-only, GET-only and /mcp refusals carry code method_not_allowed (the ERROR_SCHEMA requires it)',
+      refusals.every((r) => r.status === 405 && r.body?.ok === false && r.body.code === 'method_not_allowed' && typeof r.body.error === 'string'));
+    // The invariant behind both: no JSON envelope with ok: false is written without a code.
+    const uncoded = [];
+    for (const f of readdirSync(join(root, 'worker')).filter((x) => x.endsWith('.ts')).map((x) => `worker/${x}`)) {
+      const src = read(f);
+      for (const m of src.matchAll(/ok: false(?! as const)/g)) {
+        const obj = src.slice(m.index, src.indexOf('}', m.index));
+        if (!/\bcode\b/.test(obj)) uncoded.push(`${f}@${src.slice(0, m.index).split('\n').length}`);
+      }
+    }
+    check(`errors: every ok:false envelope in the worker carries a code${uncoded.length ? ` (missing: ${uncoded.join(', ')})` : ''}`, uncoded.length === 0);
+    // #16: the deploy hook URL is a secret; a failed POST to it is logged without the raw error, which can carry the URL.
+    {
+      const HOOK = 'https://api.cloudflare.com/client/v4/pages/webhooks/deploy_hooks/SECRET-7d3f';
+      const realFetch = globalThis.fetch;
+      const realError = console.error;
+      const logged = [];
+      const pending = [];
+      globalThis.fetch = async (u) => { throw new TypeError(`fetch failed: ${String(u?.url ?? u)}`); };
+      console.error = (...a) => { logged.push(a.map((x) => (x instanceof Error ? `${x.name}: ${x.message} ${x.stack}` : String(x))).join(' ')); };
+      try {
+        await worker.scheduled({ cron: '0 */6 * * *', scheduledTime: 0 }, { DEPLOY_HOOK_URL: HOOK }, { waitUntil(p) { pending.push(p); } });
+        await Promise.all(pending);
+      } finally {
+        globalThis.fetch = realFetch;
+        console.error = realError;
+      }
+      // mutant: log `e` raw in the deploy hook catch -> the hook URL reaches the logs
+      check('deploy hook: a failed POST is logged (deploy hook failed) without the hook URL',
+        logged.length === 1 && logged[0].startsWith('deploy hook failed') && !logged.join(' ').includes('SECRET-7d3f'));
     }
   }
   // ── Input validation: slippageBps and deadlineSec are decimal integers, nothing Number() also reads. ──
@@ -524,6 +895,111 @@ try {
     // mutant: drop the zero-address test in decodeQuote -> a request paying 0x0 gets calldata
     check('input: decode request.recipient 0x000…000 -> 400 bad_recipient', (() => { const d = decodeQuote(dreq(Z), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_recipient'; })());
     check('input: decode request.recipient non-zero passes the recipient check', decodeQuote(dreq(R), '0x').code !== 'bad_recipient');
+  }
+  // ── Inbound body: counted in bytes as it streams (no content-length when chunked), cut at 512 KiB. ──
+  {
+    const { readJsonBody } = await load('worker/quoteApi.ts');
+    const { handleMcp: mcpH } = await load('worker/mcp.ts');
+    const CAP = 512 * 1024;
+    const enc = new TextEncoder();
+    let cancelled = 0, pulled = 0;
+    // A chunked POST: a stream body, so no content-length header is sent.
+    const post = (bytes, chunk = 16_384, url = 'https://x/api/quote/batch') => { cancelled = 0; pulled = 0; let at = 0;
+      return new Request(url, { method: 'POST', duplex: 'half', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: new ReadableStream({ pull(c) { if (at >= bytes.length) { c.close(); return; } c.enqueue(bytes.slice(at, at + chunk)); at += chunk; pulled = at; }, cancel() { cancelled++; } }) }); };
+    const str = (n, ch = 'a') => enc.encode(`"${ch.repeat(n)}"`);
+    check('inbound body: a chunked request carries no content-length (the case under test)', post(str(1)).headers.get('content-length') === null);
+    // mutant: ceiling off by one (size > cap + 1) -> one byte over parses
+    const atCap = await readJsonBody(post(str(CAP - 2)));
+    check('inbound body: exactly 524,288 bytes parses', atCap.ok === true && atCap.value.length === CAP - 2);
+    const over = await readJsonBody(post(str(CAP - 1)));
+    check('inbound body: 524,289 bytes -> too_large', over.ok === false && over.code === 'too_large');
+    // mutant: back to request.text() -> a chunked 600 KiB body is read whole (no content-length to refuse on)
+    const big = await readJsonBody(post(new Uint8Array(600 * 1024).fill(32)));
+    check('inbound body: a chunked 600 KiB body -> too_large, stream cancelled before the end',
+      big.ok === false && big.code === 'too_large' && cancelled === 1 && pulled <= CAP + 2 * 16_384);
+    // mutant: count characters (text().length) -> 262,145 × "é" is 262,147 chars but 524,292 bytes
+    const multi = await readJsonBody(post(str(CAP / 2 + 1, 'é')));
+    check('inbound body: 512 KiB counted in bytes, not characters (262,145 × é -> too_large)', multi.ok === false && multi.code === 'too_large');
+    const multiOk = await readJsonBody(post(str(CAP / 2 - 1, 'é')));
+    check('inbound body: 262,143 × é (524,288 bytes) parses', multiOk.ok === true && multiOk.value.length === CAP / 2 - 1);
+    const bad = await readJsonBody(post(enc.encode('{"a":')));
+    check('inbound body: malformed JSON under the ceiling -> bad_json, not too_large', bad.ok === false && bad.code === 'bad_json');
+    // A lying content-length under the ceiling does not buy a bigger read.
+    const lie = new Request('https://x/api/quote/batch', { method: 'POST', duplex: 'half', headers: { 'content-length': '10' }, body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array(CAP + 1).fill(32)); c.close(); } }) });
+    check('inbound body: a content-length under the ceiling does not lift it', (await readJsonBody(lie)).code === 'too_large');
+    // /mcp reads through the same reader: a chunked 600 KiB call is a 413, not a parse.
+    const mcpBig = await mcpH(post(new Uint8Array(600 * 1024).fill(32), 16_384, 'https://x/mcp'));
+    check('inbound body: /mcp answers a chunked 600 KiB body with 413', mcpBig.status === 413 && cancelled === 1);
+  }
+  // ── Input validation: amountIn ≤ 2^128-1 (the Router's bound), tokens never the zero address,
+  //    reserved tickers never looked up by name, find query ≤ 64 characters. ──
+  {
+    const { handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
+    const { handleFindToken: findH } = await load('worker/findToken.ts');
+    const Z = `0x${'0'.repeat(40)}`;
+    const U128 = (1n << 128n) - 1n;
+    const prepA = (amountIn, extra = {}) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn, ...extra }));
+    const dreqA = (o) => ({ chainId: 8453, version: '1.0.0', fn: 'previewPlan', tokenIn: base.weth, tokenOut: base.usdc, amountIn: '1000000', ...o });
+    // mutant: prepare back to the uint256 bound -> 2^128 is prepared (and reverts at the Router)
+    check('input: prepare amountIn 2^128-1 accepted, 2^128 -> 400 bad_amount',
+      prepA(U128.toString()).ok && (() => { const r = prepA((U128 + 1n).toString()); return !r.ok && r.status === 400 && r.code === 'bad_amount'; })());
+    // mutant: decode back to the uint256 bound -> a forged request at 2^128 gets past validation
+    check('input: decode request.amountIn 2^128 -> 400 bad_amount; 2^128-1 passes the amount check',
+      (() => { const d = decodeQuote(dreqA({ amountIn: (U128 + 1n).toString() }), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_amount'; })()
+      && decodeQuote(dreqA({ amountIn: U128.toString() }), '0x').code !== 'bad_amount');
+    // mutant: drop the zero-address token test in parseQuoteParams -> a quote for token 0x0 is prepared
+    check('input: prepare tokenIn / tokenOut 0x000…000 -> 400 bad_token_in / bad_token_out',
+      (() => { const a = prepareFromParams(new URLSearchParams({ chain: 'base', in: Z, out: 'USDC', amountIn: '1' }));
+        const b = prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: Z, amountIn: '1' }));
+        return !a.ok && a.code === 'bad_token_in' && !b.ok && b.code === 'bad_token_out'; })());
+    // mutant: drop the zero-address token test in decodeQuote
+    check('input: decode request.tokenIn / tokenOut 0x000…000 -> 400 bad_token_in / bad_token_out',
+      decodeQuote(dreqA({ tokenIn: Z }), '0x').code === 'bad_token_in' && decodeQuote(dreqA({ tokenOut: Z }), '0x').code === 'bad_token_out'
+      && !['bad_token_in', 'bad_token_out'].includes(decodeQuote(dreqA({}), '0x').code));
+    // mutant: only USDC skipped in resolveUnknownSymbols -> BZPX / USDG are searched on DexScreener and a
+    // third party's token by that name is quoted
+    const realFetch = globalThis.fetch;
+    const hosts = [];
+    globalThis.fetch = async (u) => { hosts.push(String(u)); return new Response(JSON.stringify({ pairs: [{ chainId: 'base', baseToken: { address: '0x00000000000000000000000000000000000000b2', symbol: 'BZPX' }, liquidity: { usd: 9e9 }, volume: { h24: 9e9 } }] }), { status: 200 }); };
+    try {
+      for (const sym of ['BZPX', 'bzpx', 'USDG']) {
+        hosts.length = 0;
+        const r = await fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${sym}&out=${base.usdc}&amountIn=1000000`));
+        const b = await r.json();
+        check(`input: first-party quote in=${sym} on Base is never looked up by name (no DexScreener call, 400 bad_token_in)`,
+          r.status === 400 && b.code === 'bad_token_in' && !hosts.some((h) => /dexscreener/.test(h)));
+      }
+    } finally { globalThis.fetch = realFetch; }
+    // mutant: drop the query length bound in handleFindToken -> a 65-character query reaches the indexes
+    const seenQ = [];
+    const spyF = async (req) => { seenQ.push(req.query); return { ok: true, candidates: [] }; };
+    const q65 = await findH(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${'a'.repeat(65)}`), { findToken: spyF });
+    await findH(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${'a'.repeat(64)}`), { findToken: spyF }).catch(() => {});
+    check('input: find query of 65 characters -> 400 bad_query; 64 reaches the finder',
+      q65.status === 400 && (await q65.json()).code === 'bad_query' && seenQ.length === 1 && seenQ[0].length === 64);
+  }
+  // ── Input validation: a parameter sent empty is refused, never read as absent (7413). The MCP tool
+  // dropped '' before the REST parser saw it (userMinOut:'' silently lost the caller's floor); the REST
+  // parser read ?recipient= as no recipient. One judge: the REST parser, for both doors. ──
+  {
+    const { callTool: tool } = await load('worker/mcp.ts');
+    const P = { chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000' };
+    const code = (args) => { const r = tool('prepare_quote', args); return r.body.ok === false ? r.body.code : 'ok'; };
+    // mutant: MCP skips '' again -> the empty userMinOut is dropped and the prepare is ok
+    check("input: MCP prepare_quote userMinOut:'' -> bad_min_out (not dropped)", code({ ...P, userMinOut: '' }) === 'bad_min_out');
+    check("input: MCP prepare_quote slippageBps:'' -> bad_slippage", code({ ...P, slippageBps: '' }) === 'bad_slippage');
+    // mutant: REST `if (rawRcpt)` -> an empty recipient reads as none
+    check("input: MCP prepare_quote recipient:'' -> bad_recipient", code({ ...P, recipient: '' }) === 'bad_recipient');
+    const rest = prepareFromParams(new URLSearchParams('chain=base&in=WETH&out=USDC&amountIn=1000000000000000000&recipient='));
+    check('input: REST ?recipient= (empty) -> 400 bad_recipient', !rest.ok && rest.status === 400 && rest.code === 'bad_recipient');
+    // Over-tightening pin: null is absent. For the string params it is absent twice over (the skip and
+    // the string/number/boolean filter), so dropping one clause alone is equivalent there; both together
+    // turn null into 'null'. For exact/usd only the skip covers it: it is NOT equivalent (next check).
+    check('input: MCP prepare_quote userMinOut:null and recipient:undefined stay absent', code({ ...P, userMinOut: null, recipient: undefined }) === 'ok');
+    // mutant: MCP skips undefined only -> exact:null / usd:null become bad_request
+    check('input: MCP prepare_quote exact:null stays absent', code({ ...P, exact: null }) === 'ok');
+    check('input: MCP prepare_quote usd:null stays absent', code({ ...P, usd: null }) === 'ok');
   }
   // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
   // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
@@ -712,10 +1188,10 @@ try {
     const blockOf = (b = BLOCK) => ok(efr({ abi: MC, functionName: 'getBlockNumber', result: b }));
     const dec = (d) => ok(efr({ abi: MC, functionName: 'decimals', result: d }));
     // A previewPlan answer whose route walks `path` (2+ tokens) and nets `netOut`.
-    const pp = (path, amountIn, netOut, hopIns = []) => {
+    const pp = (path, amountIn, netOut, hopIns = [], canExecute = netOut > 0n) => {
       const hops = path.slice(1).map((to, i) => ({ tokenIn: path[i], tokenOut: to, amountIn: hopIns[i] ?? amountIn, expectedOut: netOut, legs: [leg(1, hopIns[i] ?? amountIn, netOut)] }));
       const route = { hops, totalOut: netOut, singleOut: netOut, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 1n, hasSurplus: false, isV4Bundle: false };
-      const pv = { route, grossOut: netOut, protocolFee: 0n, safetyBuffer: 0n, netOut, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 1n, hops: BigInt(hops.length), legs: BigInt(hops.length), topology: 0, bridgeUsed: ZERO, canExecute: netOut > 0n };
+      const pv = { route, grossOut: netOut, protocolFee: 0n, safetyBuffer: 0n, netOut, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 1n, hops: BigInt(hops.length), legs: BigInt(hops.length), topology: 0, bridgeUsed: ZERO, canExecute };
       return ok(efr({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [pv, route, false] }));
     };
     const agg = (entries) => efr({ abi: MC, functionName: 'aggregate3', result: entries });
@@ -812,6 +1288,18 @@ try {
     const zero = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 0n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 0n)]));
     check('usd netOut 0 on every via: not measured (absent is not zero)',
       zero.ok && zero.body.usdValue === null && zero.body.vias.every((v) => v.status === 'not measured' && /netOut is 0/.test(v.reason)));
+    // A leg the Quoter itself says cannot execute (canExecute false) is not a measurement of what the token
+    // fetches, whatever netOut it reports. mutant: drop the canExecute test in measureLeg -> it is priced
+    const noExec = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n, [], false),
+      pp([T, base.weth], A, 10n ** 15n, [], false), pp([base.weth, base.usdc], ONE, 3_000_000_000n, [], false)]));
+    check('usd canExecute false on every leg: not measured (the Quoter\'s own verdict), value null',
+      noExec.ok && noExec.body.usdValue === null && noExec.body.usd === 'not measured'
+      && noExec.body.vias.length > 0 && noExec.body.vias.every((v) => v.status === 'not measured' && /cannot execute/.test(v.reason)));
+    const oneNoExec = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n),
+      pp([T, base.weth], A, 10n ** 15n, [], false), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    check('usd canExecute false on the T -> WETH leg only: that via is not measured, the others still are',
+      oneNoExec.ok && oneNoExec.body.vias.some((v) => v.status === 'not measured' && /cannot execute/.test(v.reason))
+      && oneNoExec.body.vias.some((v) => v.status !== 'not measured'));
     const empty = ok(efr({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [{ route: { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false }, grossOut: 0n, protocolFee: 0n, safetyBuffer: 0n, netOut: 7n, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 0n, hops: 0n, legs: 0n, topology: 0, bridgeUsed: ZERO, canExecute: false }, { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false }, false] }));
     // mutant: drop the hops.length === 0 test (netOut 7 with no route would count)
     const emp = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), empty, fail(), fail()]));
@@ -1324,6 +1812,24 @@ try {
     check('openapi: decode 200 has a USD variant declaring every key of a complete value, a `next` answer and a "not measured" one',
       declares(usdVar, fin.body) && declares(usdVar, disc.body) && nm.ok && nm.body.usd === 'not measured' && declares(usdVar, nm.body));
     check('openapi: decode 200 quote variant declares usd and usdOut', !!quoteVar && 'usd' in quoteVar.properties && 'usdOut' in quoteVar.properties);
+    // 5657: the schema says what the handlers answer.
+    const batchVar = variants.find((v) => !!v.properties?.results);
+    const batchBody = await (await handleDecode(new Request('https://blazephoenix.xyz/api/quote/decode',
+      { method: 'POST', body: JSON.stringify({ items: [{ request: {}, result: '0x' }] }) }))).json();
+    // mutant: drop the batch variant from the decode 200 oneOf -> an items answer matches no declared shape
+    check('openapi: decode 200 has an items variant declaring every key of a batch answer, each result a quote or an error',
+      declares(batchVar, batchBody) && batchVar.required.every((k) => k in batchBody)
+      && batchVar.properties.results.items.oneOf.some((v) => JSON.stringify(v.required) === '["ok","code","error"]')
+      && Object.keys(batchBody.results[0]).every((k) => ['ok', 'code', 'error'].includes(k)));
+    // mutant: drop recipient (or deadline) from QUOTE_SCHEMA -> the decode answers a key its schema does not declare
+    check('openapi: decode 200 quote variant declares the tx siblings recipient and deadline', !!quoteVar && 'recipient' in quoteVar.properties && 'deadline' in quoteVar.properties);
+    const amountPattern = new RegExp(OPENAPI.paths['/api/quote'].get.parameters.find((q) => q.name === 'amountIn').schema.pattern);
+    const MAX_IN = (1n << 128n) - 1n;
+    const prepAmount = (a) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: a }));
+    // mutant: restore the 77-digit pattern -> a 40-digit amount the Router refuses validates against the schema
+    check('openapi: amountIn pattern takes 2^128-1 (prepared) and no 40-digit amount; 2^128 is refused bad_amount by the handler',
+      amountPattern.test(MAX_IN.toString()) && prepAmount(MAX_IN.toString()).ok
+      && !amountPattern.test((10n ** 39n).toString()) && prepAmount((MAX_IN + 1n).toString()).code === 'bad_amount');
     // Docs (mutant: the old wording back)
     const llmsTxt = read('llms.txt');
     check('docs: llms.txt counts legs per via, not hops', !/at most 2 hops each/.test(llmsTxt) && /at most 2 legs each/.test(llmsTxt));

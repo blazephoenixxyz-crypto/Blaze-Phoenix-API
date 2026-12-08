@@ -34,7 +34,7 @@ const QUOTE_SCHEMA = {
     },
     grossAmountOut: {
       type: 'string',
-      description: 'output before the protocol fee (same as quote.grossOut); amountOut + quote.protocolFee. Absent on a 2.x exact multi-hop quote, where the fee is taken on the anchor hop\'s input (quote.feeTakenOn) and every figure is already net',
+      description: 'output before the protocol fee (same as quote.grossOut); amountOut + quote.protocolFee. Absent on a 2.x exact quote: amountOut is the Quoter\'s net figure, the fee taken where the Router takes it (quote.feeTakenOn: the anchor hop\'s input on a multi-hop route; on a single hop the output when it ends in a bridge, else the input)',
     },
     quote: {
       type: 'object',
@@ -100,10 +100,12 @@ const QUOTE_SCHEMA = {
       },
     },
     minOut: { type: 'string', description: 'minimum encoded in tx: the greatest of your userMinOut, netOut − slippage and the on-chain floor' },
+    recipient: { type: 'string', description: 'with tx: the address the calldata pays (the prepared request.recipient)' },
+    deadline: { type: 'string', description: 'with tx: the unix deadline encoded in the calldata (the prepared request.deadline)' },
     entry: { type: 'string', enum: ['swapExactIn', 'swapExactInNative'] },
     encodedBy: { type: 'string', enum: ['quoter', 'site'] },
     approval: { type: 'object', description: 'ERC-20 input: approve the Router for tokenIn before sending tx' },
-    txError: { type: 'object', description: 'why no tx was emitted (not_executable, calldata_mismatch, wrap_required, deadline_passed, min_required — decode is pure and cannot authenticate your node, so a tx needs a userMinOut pinned by the caller; a recipient without one answers min_required)' },
+    txError: { type: 'object', description: 'why no tx was emitted (not_executable, calldata_mismatch, wrap_required, deadline_passed, deadline_too_far (more than 3600 s ahead), min_required — decode is pure and cannot authenticate your node, so a tx needs a userMinOut pinned by the caller; a recipient without one answers min_required)' },
     exact: {
       type: 'object',
       description: 'mode exact only: what the pool dry-run measures (`tested`) and what it does not (`notTested`)',
@@ -205,6 +207,17 @@ const QUOTE_WITH_USD_SCHEMA = {
   },
 } as const;
 
+/** A decode sent as `items`: one entry per item, in order, each a decoded quote or its error. */
+const DECODE_BATCH_SCHEMA = {
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    count: { type: 'integer' },
+    results: { type: 'array', items: { oneOf: [QUOTE_WITH_USD_SCHEMA, ERROR_SCHEMA] } },
+  },
+  required: ['ok', 'count', 'results'],
+} as const;
+
 const QUOTE_PARAMS = [
   {
     name: 'chain', in: 'query', required: true,
@@ -223,8 +236,8 @@ const QUOTE_PARAMS = [
   },
   {
     name: 'amountIn', in: 'query', required: true,
-    description: 'input amount in the token’s base units (integer, wei-style)',
-    schema: { type: 'string', pattern: '^[0-9]{1,77}$' },
+    description: 'input amount in the token’s base units (integer, wei-style), at most 2^128−1 (the Router limit; above it: 400 bad_amount)',
+    schema: { type: 'string', pattern: '^[0-9]{1,39}$' },
   },
   {
     name: 'recipient', in: 'query', required: false,
@@ -345,7 +358,7 @@ export const OPENAPI = {
         },
         responses: {
           '200': { description: 'decoded quote (with `usd` and `usdOut` when asked), or the USD value alone when the body has only `usd`',
-            content: { 'application/json': { schema: { oneOf: [QUOTE_WITH_USD_SCHEMA, USD_SCHEMA] } } } },
+            content: { 'application/json': { schema: { oneOf: [QUOTE_WITH_USD_SCHEMA, USD_SCHEMA, DECODE_BATCH_SCHEMA] } } } },
           '400': { description: 'invalid request/result', content: { 'application/json': { schema: ERROR_SCHEMA } } },
           '422': { description: 'empty result (no_route), not a Quoter answer (decode_failed), or not the Quoter answer to this request (result_mismatch)', content: { 'application/json': { schema: ERROR_SCHEMA } } },
         },
