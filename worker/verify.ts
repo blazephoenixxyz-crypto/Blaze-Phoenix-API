@@ -18,6 +18,7 @@
 import { toFunctionSelector, decodeAbiParameters, parseAbiParameters } from 'viem';
 import { CHAINS } from '../src/config/chains';
 import { CORS_HEADERS } from './quoteApi';
+import { readJsonCapped, UPSTREAM_REDIRECT } from '../src/lib/upstream';
 
 interface AssetsEnv { ASSETS: { fetch: (req: Request) => Promise<Response> } }
 
@@ -47,6 +48,7 @@ async function rpcJson(rpc: string, body: unknown): Promise<{ result?: string } 
     const res = await fetch(rpc, {
       method: 'POST',
       signal: ctrl.signal,
+      redirect: UPSTREAM_REDIRECT,
       headers: {
         'content-type': 'application/json',
         origin: 'https://blazephoenix.xyz',
@@ -55,7 +57,7 @@ async function rpcJson(rpc: string, body: unknown): Promise<{ result?: string } 
       body: JSON.stringify(body),
     });
     if (!res.ok) return null;
-    return (await res.json()) as { result?: string };
+    return (await readJsonCapped(res)) as { result?: string };
   } catch {
     return null;
   } finally {
@@ -88,7 +90,10 @@ const json = (status: number, payload: unknown, cacheSecs = 300): Response =>
 export async function handleVerify(url: URL, env: AssetsEnv): Promise<Response> {
   const factsRes = await env.ASSETS.fetch(new Request(new URL('/facts.json', url.origin)));
   if (!factsRes.ok) return json(500, { ok: false, code: 'facts_unreadable', error: 'facts.json not readable' });
-  const facts = ((await factsRes.json()) as { facts?: Fact[] }).facts ?? [];
+  let facts: Fact[];
+  try { facts = ((await readJsonCapped(factsRes)) as { facts?: Fact[] }).facts ?? []; } catch {
+    return json(500, { ok: false, code: 'facts_unreadable', error: 'facts.json not readable' });
+  }
 
   const id = url.searchParams.get('fact');
   if (!id) {
