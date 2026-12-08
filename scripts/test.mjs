@@ -993,9 +993,13 @@ try {
     check("input: MCP prepare_quote recipient:'' -> bad_recipient", code({ ...P, recipient: '' }) === 'bad_recipient');
     const rest = prepareFromParams(new URLSearchParams('chain=base&in=WETH&out=USDC&amountIn=1000000000000000000&recipient='));
     check('input: REST ?recipient= (empty) -> 400 bad_recipient', !rest.ok && rest.status === 400 && rest.code === 'bad_recipient');
-    // Over-tightening pin: null is absent twice over (the skip and the string/number/boolean filter), so
-    // dropping one clause alone is an equivalent mutant (logged); both together turn null into 'null'.
+    // Over-tightening pin: null is absent. For the string params it is absent twice over (the skip and
+    // the string/number/boolean filter), so dropping one clause alone is equivalent there; both together
+    // turn null into 'null'. For exact/usd only the skip covers it: it is NOT equivalent (next check).
     check('input: MCP prepare_quote userMinOut:null and recipient:undefined stay absent', code({ ...P, userMinOut: null, recipient: undefined }) === 'ok');
+    // mutant: MCP skips undefined only -> exact:null / usd:null become bad_request
+    check('input: MCP prepare_quote exact:null stays absent', code({ ...P, exact: null }) === 'ok');
+    check('input: MCP prepare_quote usd:null stays absent', code({ ...P, usd: null }) === 'ok');
   }
   // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
   // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
