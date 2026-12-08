@@ -278,6 +278,23 @@ try {
   const mAbove = decodeTx(2_300_000_000n);
   check('calldata: userMinOut above netOut less slippage -> tx minOut is userMinOut',
     mAbove.ok && mAbove.body.tx !== undefined && mAbove.body.minOut === '2300000000');
+  // The decode's min_above_quote is the Quoter's own: previewPlanWithMinOut carries userMinOut into
+  // effectiveMinOut, so a userMinOut above netOut is an answer that cannot execute (no tx), and an
+  // "executable" one under its own minimum is not the Quoter's answer (422).
+  // mutant: drop the "executable below its own minimum" check -> the forged answer gets a tx
+  {
+    const umo = 2_310_265_268n; // netOut + 1
+    const r = txReq(50, umo);
+    const pvNo = { ...preview(live, pack(live, down), umo), canExecute: false };
+    const pvYes = { ...pvNo, canExecute: true };
+    const enc = (pv) => encodeFunctionResult({ abi: QUOTER_ABI, functionName: r.fn, result: [pv, pv.route, false] });
+    const no = decodeQuote(r, enc(pvNo), NOW);
+    const yes = decodeQuote(r, enc(pvYes), NOW);
+    check('calldata: decode, userMinOut = netOut + 1 -> the Quoter says not executable, no tx',
+      pvNo.netOut === umo - 1n && no.ok && no.body.tx === undefined && no.body.txError?.code === 'not_executable');
+    check('calldata: decode, userMinOut = netOut + 1 forged executable -> 422, no tx',
+      !yes.ok && yes.code === 'result_mismatch' && /below its own minimum/.test(yes.message));
+  }
   const mBelow = decodeTx(2_290_000_000n);
   check('calldata: userMinOut below netOut less slippage -> tx minOut is netOut less slippage',
     mBelow.ok && mBelow.body.tx !== undefined && mBelow.body.minOut === netMinusSlip.toString());
@@ -306,12 +323,12 @@ try {
   {
     const USER = '0x00000000000000000000000000000000000000b0';
     const FLOOR = honest.netOut - (honest.netOut * 50n) / BPS;
-    const fpAt = async (qs) => {
+    const fpAt = async (qs, pv = honest) => {
       let rpcCalls = 0;
       globalThis.fetch = async () => {
         rpcCalls++;
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1,
-          result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [honest, live, false] }) }), { status: 200 });
+          result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [pv, live, false] }) }), { status: 200 });
       };
       try {
         const b = await (await handleQuoteFirstParty(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=${ONE}${qs}`))).json();
@@ -335,6 +352,21 @@ try {
     check('first-party quote: slippageBps=0 -> signs netOut', (await fpAt(`${fpR}&slippageBps=0`)).min === honest.netOut);
     check('first-party quote: slippageBps=200 -> signs effectiveMinOut (never under it)',
       (await fpAt(`${fpR}&slippageBps=200`)).min === honest.effectiveMinOut);
+    // A userMinOut the quote does not reach (SDK min_above_exact, ceiling = the preview's netOut:
+    // the first-party path calls previewPlan, which never sees userMinOut) emits no tx.
+    // mutant: ceiling netOut + 1 (or no gate) -> netOut + 1 is signed
+    const above = await fpAt(`${fpR}&userMinOut=${honest.netOut + 1n}`);
+    check('first-party quote: userMinOut = netOut + 1 -> no tx, txError min_above_quote',
+      above.b.ok === true && above.b.tx === undefined && above.b.txError?.code === 'min_above_quote');
+    // mutant: userMinOut >= netOut refused -> the quote's own netOut is not signed
+    check('first-party quote: userMinOut = netOut -> signs netOut (the ceiling is inclusive)',
+      (await fpAt(`${fpR}&userMinOut=${honest.netOut}`)).min === honest.netOut);
+    // A faulty node: an executable preview whose effectiveMinOut sits above its netOut. The floor the
+    // site signs is that effectiveMinOut; a userMinOut between netOut and it is not above the floor.
+    // mutant: drop the floor clause -> refused
+    const odd = { ...honest, effectiveMinOut: honest.netOut + 10n };
+    check('first-party quote: userMinOut above netOut but not above the floor -> signs the floor',
+      (await fpAt(`${fpR}&userMinOut=${honest.netOut + 5n}`, odd)).min === honest.netOut + 10n);
   }
 
   // 2.x, with the registry holding a Base 2.0.0 set for these checks: the fee and the buffer
