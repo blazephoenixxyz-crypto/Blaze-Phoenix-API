@@ -512,8 +512,11 @@ try {
     check('upstream cap: a body of exactly the ceiling parses', atCap.v === 'abcdef');
     // mutant: drop the reader cancel past the ceiling -> the stream is left open
     check('upstream cap: one byte over the ceiling throws and cancels the stream', overCap.threw === true && overCap.cancelled === true);
-    // mutant: count characters instead of bytes -> "éé" (4 chars, 6 bytes) passes a 5-byte ceiling
-    check('upstream cap: the ceiling counts bytes, not characters', (await capped('"éé"', 5)).threw === true && (await capped('"éé"', 6)).v === 'éé');
+    // mutant: count characters instead of bytes -> "éé" (4 chars, 6 bytes) passes a 5-byte ceiling. The body
+    // arrives as one chunk too: split byte by byte, a per-chunk character count equals the byte count.
+    const bySplit = [];
+    for (const split of [1, Infinity]) bySplit.push((await capped('"éé"', 5, split)).threw === true && (await capped('"éé"', 6, split)).v === 'éé');
+    check('upstream cap: the ceiling counts bytes, not characters', bySplit.length === 2 && bySplit.every(Boolean));
 
     // Every upstream reader in the worker: an answer that streams past the ceiling is cut there.
     const realFetch = globalThis.fetch;
