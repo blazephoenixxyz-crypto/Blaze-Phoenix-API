@@ -100,6 +100,8 @@ const QUOTE_SCHEMA = {
       },
     },
     minOut: { type: 'string', description: 'minimum encoded in tx: the greatest of your userMinOut, netOut − slippage and the on-chain floor' },
+    recipient: { type: 'string', description: 'with tx: the address the calldata pays (the prepared request.recipient)' },
+    deadline: { type: 'string', description: 'with tx: the unix deadline encoded in the calldata (the prepared request.deadline)' },
     entry: { type: 'string', enum: ['swapExactIn', 'swapExactInNative'] },
     encodedBy: { type: 'string', enum: ['quoter', 'site'] },
     approval: { type: 'object', description: 'ERC-20 input: approve the Router for tokenIn before sending tx' },
@@ -205,6 +207,17 @@ const QUOTE_WITH_USD_SCHEMA = {
   },
 } as const;
 
+/** A decode sent as `items`: one entry per item, in order, each a decoded quote or its error. */
+const DECODE_BATCH_SCHEMA = {
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    count: { type: 'integer' },
+    results: { type: 'array', items: { oneOf: [QUOTE_WITH_USD_SCHEMA, ERROR_SCHEMA] } },
+  },
+  required: ['ok', 'count', 'results'],
+} as const;
+
 const QUOTE_PARAMS = [
   {
     name: 'chain', in: 'query', required: true,
@@ -223,8 +236,8 @@ const QUOTE_PARAMS = [
   },
   {
     name: 'amountIn', in: 'query', required: true,
-    description: 'input amount in the token’s base units (integer, wei-style)',
-    schema: { type: 'string', pattern: '^[0-9]{1,77}$' },
+    description: 'input amount in the token’s base units (integer, wei-style), at most 2^128−1 (the Router limit; above it: 400 bad_amount)',
+    schema: { type: 'string', pattern: '^[0-9]{1,39}$' },
   },
   {
     name: 'recipient', in: 'query', required: false,
@@ -345,7 +358,7 @@ export const OPENAPI = {
         },
         responses: {
           '200': { description: 'decoded quote (with `usd` and `usdOut` when asked), or the USD value alone when the body has only `usd`',
-            content: { 'application/json': { schema: { oneOf: [QUOTE_WITH_USD_SCHEMA, USD_SCHEMA] } } } },
+            content: { 'application/json': { schema: { oneOf: [QUOTE_WITH_USD_SCHEMA, USD_SCHEMA, DECODE_BATCH_SCHEMA] } } } },
           '400': { description: 'invalid request/result', content: { 'application/json': { schema: ERROR_SCHEMA } } },
           '422': { description: 'empty result (no_route), not a Quoter answer (decode_failed), or not the Quoter answer to this request (result_mismatch)', content: { 'application/json': { schema: ERROR_SCHEMA } } },
         },

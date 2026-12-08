@@ -212,7 +212,7 @@ export default {
           return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
         };
         if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
-        const postOnly = () => new Response(JSON.stringify({ ok: false, error: 'method not allowed — POST' }), {
+        const postOnly = () => new Response(JSON.stringify({ ok: false, code: 'method_not_allowed', error: 'method not allowed — POST' }), {
           status: 405, headers: { allow: 'POST, OPTIONS', 'content-type': 'application/json', ...CORS_HEADERS },
         });
         if (path === '/api/quote/batch') {
@@ -227,7 +227,7 @@ export default {
           return mark(await handlePrepareBatch(request));
         }
         if (request.method !== 'GET') {
-          return new Response(JSON.stringify({ ok: false, error: 'method not allowed' }), {
+          return new Response(JSON.stringify({ ok: false, code: 'method_not_allowed', error: 'method not allowed' }), {
             status: 405, headers: { allow: 'GET, OPTIONS', 'content-type': 'application/json', ...CORS_HEADERS },
           });
         }
@@ -335,7 +335,7 @@ export default {
           console.log(`deploy hook -> ${r.status}${r.ok ? ' queued' : ''}`);
         })
         .catch((e) => {
-          console.error('deploy hook failed', e);
+          console.error('deploy hook failed', e instanceof Error ? e.name : typeof e); // never the raw error: it can carry the hook URL, a secret
         }),
     );
   },

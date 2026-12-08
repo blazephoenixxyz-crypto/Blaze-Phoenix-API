@@ -1,7 +1,7 @@
 // Checks that need no network, no key and no build: source checks, then the worker modules
 // themselves, transpiled in-process by the TypeScript compiler from devDependencies.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -337,6 +337,11 @@ try {
   check('builder code: the decoded tx on Base ends with the ERC-8021 suffix', mAbove.body.tx.data.endsWith(SUFFIX));
   check('builder code: the swap arguments decode unchanged in front of the suffix',
     decodeFunctionData({ abi: ROUTER_ABI, data: mAbove.body.tx.data }).args[2] === 2_300_000_000n);
+  // mutant: drop recipient from the tx spread in decodeQuote -> the body hides who the calldata pays (5874)
+  check('calldata: a decoded tx comes with the recipient it pays, the one in its calldata',
+    mAbove.body.recipient?.toLowerCase() === rcpt.toLowerCase()
+    && decodeFunctionData({ abi: ROUTER_ABI, data: mAbove.body.tx.data }).args[3] === mAbove.body.recipient
+    && noUmo.body.recipient === undefined);
   {
     const { withBuilderCode } = await load('src/lib/builderCode.ts');
     const t = { to: rcpt, data: '0xabcd', value: '0' };
@@ -743,6 +748,93 @@ try {
       check('rpc: /api/stats with eth_blockNumber 0x10 -> chains scanned', Array.isArray(goodStats) && goodStats.some((c) => c.ok === true));
     } finally {
       globalThis.fetch = realFetch;
+    }
+  }
+  // ── Honesty: a count that was not read is null, never 0 (5633); every JSON refusal carries its code (5685). ──
+  {
+    const { toEventSelector } = await import('viem');
+    const { handleStats, handleTape } = await load('worker/quoteApi.ts');
+    const SWAP = toEventSelector('Swap(address,address,address,uint256,uint256,uint256)');
+    const rpc = (result) => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { status: 200 });
+    const realFetch = globalThis.fetch;
+    let surplusAnswer;
+    let tipAnswer = '0x10';
+    globalThis.fetch = async (_url, init) => {
+      const { method, params } = JSON.parse(init?.body ?? '{}');
+      if (method === 'eth_blockNumber') return rpc(tipAnswer);
+      if (params?.[0]?.topics?.[0] === SWAP) return rpc([]);
+      return new Response(JSON.stringify(surplusAnswer), { status: 200 });
+    };
+    const base8453 = CHAINS[8453];
+    const savedVersion = base8453.protocolVersion;
+    try {
+      const stats = async (ans) => { surplusAnswer = ans; return (await handleStats()).json(); };
+      const answered = (b) => b.chains.filter((c) => c.ok);
+      const unread = await stats({ jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'query returned more than 10000 results' } });
+      // mutant: surplusPayouts starts at 0 -> a surplus that was never read reads as zero payouts
+      check('stats: surplus logs not read -> surplusPayouts null on every chain that answered, totalSurplusPayouts null',
+        answered(unread).length > 0 && answered(unread).every((c) => c.surplusPayouts === null) && unread.totalSurplusPayouts === null);
+      const none = await stats({ jsonrpc: '2.0', id: 1, result: [] });
+      // mutant: the total skips a null term (?? 0) -> covered above; mutant: null on an empty read -> red here
+      check('stats: surplus logs read and empty -> surplusPayouts 0, totalSurplusPayouts 0',
+        answered(none).length > 0 && answered(none).every((c) => c.surplusPayouts === 0) && none.totalSurplusPayouts === 0);
+      base8453.protocolVersion = '2.0.0';
+      const word = (x) => x.toString(16).padStart(64, '0');
+      const beat = { data: `0x${word(100n)}${word(101n)}` };
+      const v2read = await stats({ jsonrpc: '2.0', id: 1, result: [beat, { data: `0x${word(100n)}${word(100n)}` }] });
+      check('stats 2.x: ExecutionProof realized > quoted counts one payout, realized = quoted none',
+        v2read.chains.find((c) => c.chainId === 8453)?.surplusPayouts === 1);
+      // mutant: skip a log whose data is too short (continue) -> an unreadable proof counts as no payout
+      const v2short = await stats({ jsonrpc: '2.0', id: 1, result: [beat, { data: `0x${word(100n)}` }] });
+      check('stats 2.x: an ExecutionProof whose data cannot be read -> surplusPayouts null, totalSurplusPayouts null',
+        v2short.chains.find((c) => c.chainId === 8453)?.surplusPayouts === null && v2short.totalSurplusPayouts === null);
+      base8453.protocolVersion = savedVersion;
+      tipAnswer = null;
+      const tape = await handleTape(new URL('https://blazephoenix.xyz/api/tape?chain=base'));
+      // mutant: drop code from the tape's rpc-unreachable answer
+      check('tape: tip unreadable -> 502 with code rpc_unreachable', tape.status === 502 && (await tape.json()).code === 'rpc_unreachable');
+    } finally {
+      base8453.protocolVersion = savedVersion;
+      globalThis.fetch = realFetch;
+    }
+    const { default: worker } = await load('worker/index.ts');
+    const at = async (path, method) => {
+      const r = await worker.fetch(new Request(`https://blazephoenix.xyz${path}`, { method, ...(method === 'POST' ? { body: '{}' } : {}) }), {}, { waitUntil() {} });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    const refusals = [await at('/api/quote/batch', 'GET'), await at('/api/quote/decode', 'GET'), await at('/api/quote', 'POST'), await at('/mcp', 'GET')];
+    // mutant: drop code from any 405 (index.ts postOnly, index.ts GET-only, mcp.ts) -> red
+    check('405: POST-only, GET-only and /mcp refusals carry code method_not_allowed (the ERROR_SCHEMA requires it)',
+      refusals.every((r) => r.status === 405 && r.body?.ok === false && r.body.code === 'method_not_allowed' && typeof r.body.error === 'string'));
+    // The invariant behind both: no JSON envelope with ok: false is written without a code.
+    const uncoded = [];
+    for (const f of readdirSync(join(root, 'worker')).filter((x) => x.endsWith('.ts')).map((x) => `worker/${x}`)) {
+      const src = read(f);
+      for (const m of src.matchAll(/ok: false(?! as const)/g)) {
+        const obj = src.slice(m.index, src.indexOf('}', m.index));
+        if (!/\bcode\b/.test(obj)) uncoded.push(`${f}@${src.slice(0, m.index).split('\n').length}`);
+      }
+    }
+    check(`errors: every ok:false envelope in the worker carries a code${uncoded.length ? ` (missing: ${uncoded.join(', ')})` : ''}`, uncoded.length === 0);
+    // #16: the deploy hook URL is a secret; a failed POST to it is logged without the raw error, which can carry the URL.
+    {
+      const HOOK = 'https://api.cloudflare.com/client/v4/pages/webhooks/deploy_hooks/SECRET-7d3f';
+      const realFetch = globalThis.fetch;
+      const realError = console.error;
+      const logged = [];
+      const pending = [];
+      globalThis.fetch = async (u) => { throw new TypeError(`fetch failed: ${String(u?.url ?? u)}`); };
+      console.error = (...a) => { logged.push(a.map((x) => (x instanceof Error ? `${x.name}: ${x.message} ${x.stack}` : String(x))).join(' ')); };
+      try {
+        await worker.scheduled({ cron: '0 */6 * * *', scheduledTime: 0 }, { DEPLOY_HOOK_URL: HOOK }, { waitUntil(p) { pending.push(p); } });
+        await Promise.all(pending);
+      } finally {
+        globalThis.fetch = realFetch;
+        console.error = realError;
+      }
+      // mutant: log `e` raw in the deploy hook catch -> the hook URL reaches the logs
+      check('deploy hook: a failed POST is logged (deploy hook failed) without the hook URL',
+        logged.length === 1 && logged[0].startsWith('deploy hook failed') && !logged.join(' ').includes('SECRET-7d3f'));
     }
   }
   // ── Input validation: slippageBps and deadlineSec are decimal integers, nothing Number() also reads. ──
@@ -1705,6 +1797,24 @@ try {
     check('openapi: decode 200 has a USD variant declaring every key of a complete value, a `next` answer and a "not measured" one',
       declares(usdVar, fin.body) && declares(usdVar, disc.body) && nm.ok && nm.body.usd === 'not measured' && declares(usdVar, nm.body));
     check('openapi: decode 200 quote variant declares usd and usdOut', !!quoteVar && 'usd' in quoteVar.properties && 'usdOut' in quoteVar.properties);
+    // 5657: the schema says what the handlers answer.
+    const batchVar = variants.find((v) => !!v.properties?.results);
+    const batchBody = await (await handleDecode(new Request('https://blazephoenix.xyz/api/quote/decode',
+      { method: 'POST', body: JSON.stringify({ items: [{ request: {}, result: '0x' }] }) }))).json();
+    // mutant: drop the batch variant from the decode 200 oneOf -> an items answer matches no declared shape
+    check('openapi: decode 200 has an items variant declaring every key of a batch answer, each result a quote or an error',
+      declares(batchVar, batchBody) && batchVar.required.every((k) => k in batchBody)
+      && batchVar.properties.results.items.oneOf.some((v) => JSON.stringify(v.required) === '["ok","code","error"]')
+      && Object.keys(batchBody.results[0]).every((k) => ['ok', 'code', 'error'].includes(k)));
+    // mutant: drop recipient (or deadline) from QUOTE_SCHEMA -> the decode answers a key its schema does not declare
+    check('openapi: decode 200 quote variant declares the tx siblings recipient and deadline', !!quoteVar && 'recipient' in quoteVar.properties && 'deadline' in quoteVar.properties);
+    const amountPattern = new RegExp(OPENAPI.paths['/api/quote'].get.parameters.find((q) => q.name === 'amountIn').schema.pattern);
+    const MAX_IN = (1n << 128n) - 1n;
+    const prepAmount = (a) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: a }));
+    // mutant: restore the 77-digit pattern -> a 40-digit amount the Router refuses validates against the schema
+    check('openapi: amountIn pattern takes 2^128-1 (prepared) and no 40-digit amount; 2^128 is refused bad_amount by the handler',
+      amountPattern.test(MAX_IN.toString()) && prepAmount(MAX_IN.toString()).ok
+      && !amountPattern.test((10n ** 39n).toString()) && prepAmount((MAX_IN + 1n).toString()).code === 'bad_amount');
     // Docs (mutant: the old wording back)
     const llmsTxt = read('llms.txt');
     check('docs: llms.txt counts legs per via, not hops', !/at most 2 hops each/.test(llmsTxt) && /at most 2 legs each/.test(llmsTxt));
