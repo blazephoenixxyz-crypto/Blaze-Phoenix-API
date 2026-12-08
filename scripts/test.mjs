@@ -383,6 +383,8 @@ try {
       check(`preview ${v}: hop 1 spending hop 0's output + 1 wei -> result_mismatch`, over(T + 1n, T + 1n));
       // mutant: check hop.amountIn only, not the legs -> legs summing over hop 0's output decode
       check(`preview ${v}: hop 1 amountIn = hop 0's output but its legs sum 1 wei over -> result_mismatch`, over(T, T + 1n));
+      // mutant: check the legs only, not hop.amountIn -> a hop amountIn over hop 0's output decodes
+      check(`preview ${v}: hop 1 amountIn 1 wei over hop 0's output, legs within -> result_mismatch`, over(T + 1n, T));
       // mutant: refuse at >= (spend == output) -> the honest chain is refused
       check(`preview ${v}: hop 1 spending exactly hop 0's output -> decodes`, decode(pv(T, T), rq).ok);
       // mutant: require equality (the exact pass's chain) -> a committed input under the output is refused
@@ -399,6 +401,12 @@ try {
       };
       check(`preview ${v}: three hops, hop 2 spending hop 1's output + 1 wei -> result_mismatch, exactly it -> decodes`,
         refused(three(X + 1n), /hop 2 spends more than hop 1 delivers/, { ...rq, tokenOut: OUT3 }) && decode(three(X), { ...rq, tokenOut: OUT3 }).ok);
+      // mutant: skip the chain check on a 2.x route with no bridge -> a 2.x every-hop-fee preview spending 1 wei over decodes
+      if (v === '2.x') {
+        const z = (hopIn, legIn) => { const r = chained(hopIn, legIn); return preview(r, pack(r, round, 2)); };
+        check('preview 2.x no bridge (fee on every hop): hop 1 over by 1 wei -> result_mismatch, exactly -> decodes',
+          refused(z(T + 1n, T + 1n), /hop 1 spends more than hop 0 delivers/, rq) && decode(z(T, T), rq).ok);
+      }
     }
   } finally {
     Object.assign(set2, saved);
