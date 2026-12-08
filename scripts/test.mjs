@@ -365,6 +365,38 @@ try {
       refused(preview(two, { ...pack(two, up), safetyBuffer: up(after * 11n), netOut: after - up(after * 11n) }), /safetyBuffer/, req2));
     check('preview 2.x: a buffer under the legs\' share -> result_mismatch',
       refused(preview(two, { ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
+    // Hop continuity on the preview (5178, 7436, 8029). The Solver builds hop i on hop i-1's gross
+    // output and reports what it committed (`_buildHop`: committedIn, at most that output), so a
+    // preview hop may spend less than the hop before it delivered, never more: neither its
+    // amountIn nor the sum of its legs (the Router's spend cap is the legs' sum).
+    const chained = (hopIn, legIn) => ({ ...two, hops: [two.hops[0], { ...two.hops[1], amountIn: hopIn, legs: [leg(6, legIn, X)] }] });
+    const req1x = { ...req1, tokenOut: AERO };
+    for (const [v, rq, round] of [['1.x', req1x, down], ['2.x', req2, up]]) {
+      const pv = (hopIn, legIn) => { const r = chained(hopIn, legIn); return preview(r, pack(r, round)); };
+      const over = (hopIn, legIn) => refused(pv(hopIn, legIn), /hop 1 spends more than hop 0 delivers/, rq);
+      // mutant: drop the chain check in previewMismatches -> hop 1 spends twice what hop 0 delivered and decodes
+      check(`preview ${v}: hop 1 spending 2x hop 0's output (amountIn and legs) -> result_mismatch`, over(2n * T, 2n * T));
+      // mutant: bound the chain at prev + 1 -> one wei over decodes
+      check(`preview ${v}: hop 1 spending hop 0's output + 1 wei -> result_mismatch`, over(T + 1n, T + 1n));
+      // mutant: check hop.amountIn only, not the legs -> legs summing over hop 0's output decode
+      check(`preview ${v}: hop 1 amountIn = hop 0's output but its legs sum 1 wei over -> result_mismatch`, over(T, T + 1n));
+      // mutant: refuse at >= (spend == output) -> the honest chain is refused
+      check(`preview ${v}: hop 1 spending exactly hop 0's output -> decodes`, decode(pv(T, T), rq).ok);
+      // mutant: require equality (the exact pass's chain) -> a committed input under the output is refused
+      check(`preview ${v}: hop 1 committing 1 wei under hop 0's output -> decodes`, decode(pv(T - 1n, T - 1n), rq).ok);
+      check(`preview ${v}: hop 1 committing hop 0's output less the fee -> decodes`,
+        decode(pv(T - feeOf(T, up), T - feeOf(T, up)), rq).ok);
+      // mutant: walk hop 1 only -> a third hop spending 1 wei over hop 1's output decodes
+      const OUT3 = '0x00000000000000000000000000000000000000d1';
+      const Y = 987_654_321n;
+      const three = (hopIn) => {
+        const r = { ...two, totalOut: Y, singleOut: Y, singleOutFloor: (Y * 99n) / 100n,
+          hops: [...two.hops, { tokenIn: AERO, tokenOut: OUT3, amountIn: hopIn, expectedOut: Y, legs: [leg(7, hopIn, Y)] }] };
+        return preview(r, pack(r, round));
+      };
+      check(`preview ${v}: three hops, hop 2 spending hop 1's output + 1 wei -> result_mismatch, exactly it -> decodes`,
+        refused(three(X + 1n), /hop 2 spends more than hop 1 delivers/, { ...rq, tokenOut: OUT3 }) && decode(three(X), { ...rq, tokenOut: OUT3 }).ok);
+    }
   } finally {
     Object.assign(set2, saved);
   }

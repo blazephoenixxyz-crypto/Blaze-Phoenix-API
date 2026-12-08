@@ -341,7 +341,7 @@ export function previewMismatches(pv: Preview, req: PreparedRequest): string[] {
   // An empty route is the Quoter's no-route answer (blocked by the Phoenix Check); a non-empty one must answer this pair.
   if (pv.route.hops.length > 0 && !routeIsConsistent(pv.route, req.tokenIn, req.tokenOut)) out.push('route does not connect tokenIn → tokenOut');
   if (overspends(pv.route, BigInt(req.amountIn))) out.push('route spends more than the requested amountIn');
-  out.push(...routeSumMismatches(pv.route), ...packMismatches(pv, req.version));
+  out.push(...chainOverspends(pv.route), ...routeSumMismatches(pv.route), ...packMismatches(pv, req.version));
   return out;
 }
 
@@ -354,6 +354,19 @@ function routeSumMismatches(route: Route): string[] {
   });
   const last = route.hops[route.hops.length - 1];
   if (last && last.expectedOut !== route.totalOut) out.push('totalOut is not the last hop output');
+  return out;
+}
+
+/** The preview's hop chain: hop 0 is bounded by the request (`overspends`), hop i by what hop i-1
+ *  delivered. The Solver builds hop i on hop i-1's gross output and reports what it committed
+ *  (`_buildHop`: committedIn, at most that output; `_paysWhatItWalks` rescales both alike), so a
+ *  hop may spend less than the hop before it delivered, never more. The exact pass holds the
+ *  stricter chain in `exactMismatches`. */
+function chainOverspends(route: Route): string[] {
+  const out: string[] = [];
+  for (let i = 1; i < route.hops.length; i++) {
+    if (overspends({ ...route, hops: route.hops.slice(i) }, route.hops[i - 1].expectedOut)) out.push(`hop ${i} spends more than hop ${i - 1} delivers`);
+  }
   return out;
 }
 
