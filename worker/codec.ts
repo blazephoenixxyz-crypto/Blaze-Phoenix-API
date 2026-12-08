@@ -52,6 +52,8 @@ export type Preview = {
 export const HARD_IMPACT_BPS = 2_000;
 export const CAUTION_IMPACT_BPS = 200;
 export const DEFAULT_SLIPPAGE_BPS = 50;
+/** Widest deadline horizon: prepare takes deadlineSec 10..this, decode emits a tx only up to now + this. */
+export const MAX_DEADLINE_SEC = 3_600;
 /** An eth_call result bigger than this is not a Quoter answer. */
 export const MAX_RESULT_HEX = 400_000;
 
@@ -533,6 +535,8 @@ export function decodeQuote(rawReq: unknown, rawResult: unknown, nowSec = Math.f
       if (userMinOut > minOut) minOut = userMinOut;
       if (deadline <= BigInt(nowSec)) {
         txError = { code: 'deadline_passed', message: 'request.deadline is not in the future — prepare again; no transaction is emitted' };
+      } else if (deadline > BigInt(nowSec + MAX_DEADLINE_SEC)) {
+        txError = { code: 'deadline_too_far', message: `request.deadline is more than ${MAX_DEADLINE_SEC} s ahead — prepare again; no transaction is emitted` };
       } else if (userMinOut === 0n) {
         // The result is caller-supplied and this decode is pure: it cannot tell your node's
         // answer from a forged but self-consistent one, so a minimum derived only from the

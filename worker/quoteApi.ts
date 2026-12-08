@@ -41,7 +41,7 @@ import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
   prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
-  minOutFor, DEFAULT_SLIPPAGE_BPS,
+  minOutFor, DEFAULT_SLIPPAGE_BPS, MAX_DEADLINE_SEC,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
 import { withBuilderCode } from '../src/lib/builderCode';
@@ -54,7 +54,6 @@ import { resolveSymbolViaDex, SYMBOLISH, type ResolvedSymbol } from '../src/lib/
 const NATIVE_ETH = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
 const RPC_TIMEOUT_MS = 3_500; // per endpoint
 const MAX_RPCS = 4;           // bounded upstream fan-out per request
-const MAX_DEADLINE_SEC = 3_600;
 
 export const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
