@@ -712,10 +712,10 @@ try {
     const blockOf = (b = BLOCK) => ok(efr({ abi: MC, functionName: 'getBlockNumber', result: b }));
     const dec = (d) => ok(efr({ abi: MC, functionName: 'decimals', result: d }));
     // A previewPlan answer whose route walks `path` (2+ tokens) and nets `netOut`.
-    const pp = (path, amountIn, netOut, hopIns = []) => {
+    const pp = (path, amountIn, netOut, hopIns = [], canExecute = netOut > 0n) => {
       const hops = path.slice(1).map((to, i) => ({ tokenIn: path[i], tokenOut: to, amountIn: hopIns[i] ?? amountIn, expectedOut: netOut, legs: [leg(1, hopIns[i] ?? amountIn, netOut)] }));
       const route = { hops, totalOut: netOut, singleOut: netOut, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 1n, hasSurplus: false, isV4Bundle: false };
-      const pv = { route, grossOut: netOut, protocolFee: 0n, safetyBuffer: 0n, netOut, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 1n, hops: BigInt(hops.length), legs: BigInt(hops.length), topology: 0, bridgeUsed: ZERO, canExecute: netOut > 0n };
+      const pv = { route, grossOut: netOut, protocolFee: 0n, safetyBuffer: 0n, netOut, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 1n, hops: BigInt(hops.length), legs: BigInt(hops.length), topology: 0, bridgeUsed: ZERO, canExecute };
       return ok(efr({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [pv, route, false] }));
     };
     const agg = (entries) => efr({ abi: MC, functionName: 'aggregate3', result: entries });
@@ -812,6 +812,18 @@ try {
     const zero = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 0n), pp([T, base.weth], A, 10n ** 15n), pp([base.weth, base.usdc], ONE, 0n)]));
     check('usd netOut 0 on every via: not measured (absent is not zero)',
       zero.ok && zero.body.usdValue === null && zero.body.vias.every((v) => v.status === 'not measured' && /netOut is 0/.test(v.reason)));
+    // A leg the Quoter itself says cannot execute (canExecute false) is not a measurement of what the token
+    // fetches, whatever netOut it reports. mutant: drop the canExecute test in measureLeg -> it is priced
+    const noExec = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n, [], false),
+      pp([T, base.weth], A, 10n ** 15n, [], false), pp([base.weth, base.usdc], ONE, 3_000_000_000n, [], false)]));
+    check('usd canExecute false on every leg: not measured (the Quoter\'s own verdict), value null',
+      noExec.ok && noExec.body.usdValue === null && noExec.body.usd === 'not measured'
+      && noExec.body.vias.length > 0 && noExec.body.vias.every((v) => v.status === 'not measured' && /cannot execute/.test(v.reason)));
+    const oneNoExec = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), pp([T, base.usdc], A, 5_000_000n),
+      pp([T, base.weth], A, 10n ** 15n, [], false), pp([base.weth, base.usdc], ONE, 3_000_000_000n)]));
+    check('usd canExecute false on the T -> WETH leg only: that via is not measured, the others still are',
+      oneNoExec.ok && oneNoExec.body.vias.some((v) => v.status === 'not measured' && /cannot execute/.test(v.reason))
+      && oneNoExec.body.vias.some((v) => v.status !== 'not measured'));
     const empty = ok(efr({ abi: QUOTER_ABI, functionName: 'previewPlan', result: [{ route: { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false }, grossOut: 0n, protocolFee: 0n, safetyBuffer: 0n, netOut: 7n, ironFloor: 0n, userMinOut: 0n, effectiveMinOut: 0n, estGas: 0n, hops: 0n, legs: 0n, topology: 0, bridgeUsed: ZERO, canExecute: false }, { hops: [], totalOut: 0n, singleOut: 0n, singleOutFloor: 0n, expectedImpactBps: 0n, confidenceWad: 0n, estGas: 0n, hasSurplus: false, isV4Bundle: false }, false] }));
     // mutant: drop the hops.length === 0 test (netOut 7 with no route would count)
     const emp = decodeUsd2(r1, agg([blockOf(), dec(18), dec(6), empty, fail(), fail()]));
