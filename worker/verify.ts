@@ -56,7 +56,7 @@ async function rpcJson(rpc: string, body: unknown): Promise<{ result?: string } 
       },
       body: JSON.stringify(body),
     });
-    if (!res.ok) return null;
+    if (!res.ok) { await res.body?.cancel().catch(() => {}); return null; }
     return (await readJsonCapped(res)) as { result?: string };
   } catch {
     return null;

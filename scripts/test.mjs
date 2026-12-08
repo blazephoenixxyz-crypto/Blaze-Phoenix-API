@@ -445,6 +445,11 @@ try {
         await run(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
       // mutant: drop the body cancel before returning undefined in resolveSymbolViaDex
       check('upstream: resolveSymbolViaDex cancels the body of a non-2xx DexScreener answer', await run(() => resolveSymbolViaDex(8453, 'PEPE')));
+      // mutant: drop the body cancel on !res.ok in verify.ts rpcJson -> each refused endpoint's body stays open
+      const { handleVerify: hv } = await load('worker/verify.ts');
+      const vf = JSON.stringify({ facts: [{ id: 'f1', claim: 'c', proof: "cast call 0x1111111111111111111111111111111111111111 'totalSupply()(uint256)' --rpc-url https://mainnet.base.org" }] });
+      check('upstream: /api/verify cancels the body of every non-2xx RPC answer it skips',
+        await run(() => hv(new URL('https://blazephoenix.xyz/api/verify?fact=f1'), { ASSETS: { fetch: async () => new Response(vf, { status: 200 }) } })));
     } finally {
       globalThis.fetch = realFetch;
     }
