@@ -765,6 +765,71 @@ try {
     const mcpBig = await mcpH(post(new Uint8Array(600 * 1024).fill(32), 16_384, 'https://x/mcp'));
     check('inbound body: /mcp answers a chunked 600 KiB body with 413', mcpBig.status === 413 && cancelled === 1);
   }
+  // ── Input validation: amountIn ≤ 2^128-1 (the Router's bound), tokens never the zero address,
+  //    reserved tickers never looked up by name, find query ≤ 64 characters. ──
+  {
+    const { handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
+    const { handleFindToken: findH } = await load('worker/findToken.ts');
+    const Z = `0x${'0'.repeat(40)}`;
+    const U128 = (1n << 128n) - 1n;
+    const prepA = (amountIn, extra = {}) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn, ...extra }));
+    const dreqA = (o) => ({ chainId: 8453, version: '1.0.0', fn: 'previewPlan', tokenIn: base.weth, tokenOut: base.usdc, amountIn: '1000000', ...o });
+    // mutant: prepare back to the uint256 bound -> 2^128 is prepared (and reverts at the Router)
+    check('input: prepare amountIn 2^128-1 accepted, 2^128 -> 400 bad_amount',
+      prepA(U128.toString()).ok && (() => { const r = prepA((U128 + 1n).toString()); return !r.ok && r.status === 400 && r.code === 'bad_amount'; })());
+    // mutant: decode back to the uint256 bound -> a forged request at 2^128 gets past validation
+    check('input: decode request.amountIn 2^128 -> 400 bad_amount; 2^128-1 passes the amount check',
+      (() => { const d = decodeQuote(dreqA({ amountIn: (U128 + 1n).toString() }), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_amount'; })()
+      && decodeQuote(dreqA({ amountIn: U128.toString() }), '0x').code !== 'bad_amount');
+    // mutant: drop the zero-address token test in parseQuoteParams -> a quote for token 0x0 is prepared
+    check('input: prepare tokenIn / tokenOut 0x000…000 -> 400 bad_token_in / bad_token_out',
+      (() => { const a = prepareFromParams(new URLSearchParams({ chain: 'base', in: Z, out: 'USDC', amountIn: '1' }));
+        const b = prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: Z, amountIn: '1' }));
+        return !a.ok && a.code === 'bad_token_in' && !b.ok && b.code === 'bad_token_out'; })());
+    // mutant: drop the zero-address token test in decodeQuote
+    check('input: decode request.tokenIn / tokenOut 0x000…000 -> 400 bad_token_in / bad_token_out',
+      decodeQuote(dreqA({ tokenIn: Z }), '0x').code === 'bad_token_in' && decodeQuote(dreqA({ tokenOut: Z }), '0x').code === 'bad_token_out'
+      && !['bad_token_in', 'bad_token_out'].includes(decodeQuote(dreqA({}), '0x').code));
+    // mutant: only USDC skipped in resolveUnknownSymbols -> BZPX / USDG are searched on DexScreener and a
+    // third party's token by that name is quoted
+    const realFetch = globalThis.fetch;
+    const hosts = [];
+    globalThis.fetch = async (u) => { hosts.push(String(u)); return new Response(JSON.stringify({ pairs: [{ chainId: 'base', baseToken: { address: '0x00000000000000000000000000000000000000b2', symbol: 'BZPX' }, liquidity: { usd: 9e9 }, volume: { h24: 9e9 } }] }), { status: 200 }); };
+    try {
+      for (const sym of ['BZPX', 'bzpx', 'USDG']) {
+        hosts.length = 0;
+        const r = await fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${sym}&out=${base.usdc}&amountIn=1000000`));
+        const b = await r.json();
+        check(`input: first-party quote in=${sym} on Base is never looked up by name (no DexScreener call, 400 bad_token_in)`,
+          r.status === 400 && b.code === 'bad_token_in' && !hosts.some((h) => /dexscreener/.test(h)));
+      }
+    } finally { globalThis.fetch = realFetch; }
+    // mutant: drop the query length bound in handleFindToken -> a 65-character query reaches the indexes
+    const seenQ = [];
+    const spyF = async (req) => { seenQ.push(req.query); return { ok: true, candidates: [] }; };
+    const q65 = await findH(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${'a'.repeat(65)}`), { findToken: spyF });
+    await findH(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${'a'.repeat(64)}`), { findToken: spyF }).catch(() => {});
+    check('input: find query of 65 characters -> 400 bad_query; 64 reaches the finder',
+      q65.status === 400 && (await q65.json()).code === 'bad_query' && seenQ.length === 1 && seenQ[0].length === 64);
+  }
+  // ── Input validation: a parameter sent empty is refused, never read as absent (7413). The MCP tool
+  // dropped '' before the REST parser saw it (userMinOut:'' silently lost the caller's floor); the REST
+  // parser read ?recipient= as no recipient. One judge: the REST parser, for both doors. ──
+  {
+    const { callTool: tool } = await load('worker/mcp.ts');
+    const P = { chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000' };
+    const code = (args) => { const r = tool('prepare_quote', args); return r.body.ok === false ? r.body.code : 'ok'; };
+    // mutant: MCP skips '' again -> the empty userMinOut is dropped and the prepare is ok
+    check("input: MCP prepare_quote userMinOut:'' -> bad_min_out (not dropped)", code({ ...P, userMinOut: '' }) === 'bad_min_out');
+    check("input: MCP prepare_quote slippageBps:'' -> bad_slippage", code({ ...P, slippageBps: '' }) === 'bad_slippage');
+    // mutant: REST `if (rawRcpt)` -> an empty recipient reads as none
+    check("input: MCP prepare_quote recipient:'' -> bad_recipient", code({ ...P, recipient: '' }) === 'bad_recipient');
+    const rest = prepareFromParams(new URLSearchParams('chain=base&in=WETH&out=USDC&amountIn=1000000000000000000&recipient='));
+    check('input: REST ?recipient= (empty) -> 400 bad_recipient', !rest.ok && rest.status === 400 && rest.code === 'bad_recipient');
+    // Over-tightening pin: null is absent twice over (the skip and the string/number/boolean filter), so
+    // dropping one clause alone is an equivalent mutant (logged); both together turn null into 'null'.
+    check('input: MCP prepare_quote userMinOut:null and recipient:undefined stay absent', code({ ...P, userMinOut: null, recipient: undefined }) === 'ok');
+  }
   // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
   // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
   // that pulls the wrapped token while the request says the native coin is paid.

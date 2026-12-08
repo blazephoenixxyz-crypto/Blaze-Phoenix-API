@@ -275,6 +275,10 @@ export const UINT256_MAX = (1n << 256n) - 1n;
 /** The ONE integer-string rule of the API: decimal digits, no sign, and <= 2^256-1 (78 digits alone
  *  admit values above it). Every entry point (REST, decode, the OpenAPI pattern's limit) shares it. */
 export const isUint256Str = (s: string): boolean => INT.test(s) && BigInt(s) <= UINT256_MAX;
+/** Largest amountIn: the Router takes amounts as uint128 and refuses above (the SDK's bound). */
+export const MAX_AMOUNT_IN = (1n << 128n) - 1n;
+/** The zero address is never a token (nor a recipient). */
+export const isZeroAddress = (a: string): boolean => /^0x0{40}$/i.test(a);
 /** A JSON-RPC quantity as nodes send it (0x-prefixed hex, at most 256 bits), else null. */
 export const hexQuantity = (v: unknown): bigint | null => (typeof v === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(v) ? BigInt(v) : null);
 const FNS: readonly QuoterFn[] = ['previewPlan', 'previewPlanWithMinOut', 'previewPlanExact', 'previewAndEncode', 'previewAndEncodeWithMinOut'];
@@ -295,7 +299,10 @@ export function parsePreparedRequest(raw: unknown): { ok: true; req: PreparedReq
   if (typeof r.fn !== 'string' || !FNS.includes(r.fn as QuoterFn)) return bad('bad_request', 'request.fn is not a Quoter preview function');
   if (typeof r.tokenIn !== 'string' || !HEX_ADDR.test(r.tokenIn)) return bad('bad_token_in', 'request.tokenIn must be an address');
   if (typeof r.tokenOut !== 'string' || !HEX_ADDR.test(r.tokenOut)) return bad('bad_token_out', 'request.tokenOut must be an address');
+  if (isZeroAddress(r.tokenIn)) return bad('bad_token_in', 'request.tokenIn must not be the zero address');
+  if (isZeroAddress(r.tokenOut)) return bad('bad_token_out', 'request.tokenOut must not be the zero address');
   if (typeof r.amountIn !== 'string' || !isUint256Str(r.amountIn) || BigInt(r.amountIn) === 0n) return bad('bad_amount', 'request.amountIn must be a positive integer string');
+  if (BigInt(r.amountIn) > MAX_AMOUNT_IN) return bad('bad_amount', 'request.amountIn is above 2^128-1, the Router limit');
   if (r.userMinOut !== undefined && (typeof r.userMinOut !== 'string' || !isUint256Str(r.userMinOut))) return bad('bad_request', 'request.userMinOut must be an integer string');
   if (r.recipient !== undefined && (typeof r.recipient !== 'string' || !HEX_ADDR.test(r.recipient))) return bad('bad_recipient', 'request.recipient must be an address');
   if (r.recipient !== undefined && /^0x0{40}$/i.test(r.recipient as string)) return bad('bad_recipient', 'request.recipient must not be the zero address');

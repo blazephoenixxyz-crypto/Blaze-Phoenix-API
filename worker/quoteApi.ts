@@ -41,7 +41,7 @@ import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
   prepareQuote, decodeQuote, exactNetOut, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
-  minOutFor, DEFAULT_SLIPPAGE_BPS, MAX_DEADLINE_SEC,
+  minOutFor, DEFAULT_SLIPPAGE_BPS, MAX_DEADLINE_SEC, MAX_AMOUNT_IN, isZeroAddress,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
 import { withBuilderCode } from '../src/lib/builderCode';
@@ -125,6 +125,10 @@ export function resolveTokenParam(
   }
 }
 
+/** Tickers never looked up by name (DexScreener): BZPX until its address is published, and the
+ *  two dollar symbols, of which each chain builds in one; the other is answered with the one to use. */
+const RESERVED_TICKERS: ReadonlySet<string> = new Set(['BZPX', 'USDC', 'USDG']);
+
 /** BZPX is not resolved by ticker anywhere until its address is published. */
 export const BZPX_COMING_SOON = 'BZPX: coming soon — the token address is not published yet; pass a token address';
 
@@ -162,6 +166,8 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
     return err(400, 'bad_token_out',
       `tokenOut: ${unresolvedToken(rawOut, chainId)}`);
   }
+  if (isZeroAddress(tIn)) return err(400, 'bad_token_in', 'tokenIn must not be the zero address');
+  if (isZeroAddress(tOut)) return err(400, 'bad_token_out', 'tokenOut must not be the zero address');
 
   const nativeIn = tIn.toLowerCase() === NATIVE_ETH.toLowerCase();
   const nativeOut = tOut.toLowerCase() === NATIVE_ETH.toLowerCase();
@@ -179,10 +185,11 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
   }
   const amountIn = BigInt(rawAmt.trim());
   if (amountIn <= 0n) return err(400, 'bad_amount', 'amountIn must be > 0');
+  if (amountIn > MAX_AMOUNT_IN) return err(400, 'bad_amount', 'amountIn is above 2^128-1, the Router limit');
 
   let recipient: `0x${string}` | undefined;
   const rawRcpt = searchParams.get('recipient');
-  if (rawRcpt) {
+  if (rawRcpt !== null) { // an empty ?recipient= is refused, not read as none
     if (!HEX_ADDR.test(rawRcpt.trim())) return err(400, 'bad_recipient', 'recipient must be a 0x address');
     try { recipient = getAddress(rawRcpt.trim()); } catch { return err(400, 'bad_recipient', 'recipient checksum invalid'); }
     if (/^0x0{40}$/i.test(recipient)) return err(400, 'bad_recipient', 'recipient must not be the zero address');
@@ -488,7 +495,7 @@ async function resolveUnknownSymbols(searchParams: URLSearchParams): Promise<{
     // Already an address or a built-in symbol → nothing to do. USDC is not looked up by name
     // either: where it is not built in (Robinhood Chain, whose dollar asset is USDG) the caller
     // is told which symbol to use, never handed whatever token goes by that name.
-    if (!raw || resolveTokenParam(raw, chainId) || !SYMBOLISH.test(raw) || raw.toUpperCase() === 'USDC') return;
+    if (!raw || resolveTokenParam(raw, chainId) || !SYMBOLISH.test(raw) || RESERVED_TICKERS.has(raw.toUpperCase())) return;
     const hit = await resolveSymbolCached(chainId, raw);
     if (hit) {
       sp.set(key, hit.address);
