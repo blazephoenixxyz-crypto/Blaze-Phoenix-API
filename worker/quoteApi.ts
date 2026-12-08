@@ -334,10 +334,12 @@ function json(status: number, body: unknown, cacheSecs = 0, extra?: Record<strin
 //  Every response says what it is: meta.cache = miss | coalesced | hit.
 
 /** Full param fingerprint — the sharing key. Includes recipient/slippage so
- *  only *truly identical* requests ever share anything. */
+ *  only *truly identical* requests ever share anything. nativeIn/nativeOut are
+ *  in it too: in=ETH maps tokenIn to WETH, yet its answer differs from in=WETH. */
 export function quoteCacheKey(p: QuoteParams): string {
   return [
     p.chainId, p.tokenIn.toLowerCase(), p.tokenOut.toLowerCase(), p.amountIn.toString(),
+    p.nativeIn ? 1 : 0, p.nativeOut ? 1 : 0,
     p.exact ? 1 : 0, p.recipient?.toLowerCase() ?? '', p.slippageBps ?? '', p.deadlineSec,
     p.userMinOut?.toString() ?? '', p.version ?? '',
   ].join('|');

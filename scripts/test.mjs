@@ -81,7 +81,7 @@ try {
   const { DEPLOYMENTS } = await load('src/config/deployments.ts');
   const { QUOTER_ABI, ROUTER_ABI } = await load('src/abis/blaze.ts');
   const { decodeQuote } = await load('worker/codec.ts');
-  const { resolveTokenParam, parseQuoteParams, prepareFromParams, handleQuoteFirstParty, BZPX_COMING_SOON,
+  const { resolveTokenParam, parseQuoteParams, quoteCacheKey, prepareFromParams, handleQuoteFirstParty, BZPX_COMING_SOON,
     handleManifest, handleDeployments, handleDiscovery, handleHealth, handleDecode, parseBatchBody } = await load('worker/quoteApi.ts');
   const { handleBadge, handleSolvencyReport, SOLVENCY_COMING_SOON } = await load('worker/solvency.ts');
   const { handleOpenapi } = await load('worker/openapi.ts');
@@ -427,6 +427,31 @@ try {
     const bb = parseBatchBody({ requests: [{ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000', exact: true }] });
     const bq = bb.ok ? parseQuoteParams(bb.items[0]) : bb;
     check('input: batch item with exact: true -> exact mode', bq.ok && bq.params.exact === true);
+  }
+  // ── Quote cache key: in=ETH and in=WETH quote the same pair (ETH maps to WETH) but answer
+  //    differently (wrapRequired / unwrapAfter / note), so they must never share a cache entry. ──
+  {
+    const qs = 'chain=base&amountIn=1000000000000000000';
+    const key = (q) => { const r = parseQuoteParams(new URLSearchParams(`${qs}&${q}`)); return r.ok ? quoteCacheKey(r.params) : `!${r.code}`; };
+    // mutant: nativeIn left out of quoteCacheKey -> in=ETH is served the in=WETH answer (no wrapRequired)
+    check('cache key: in=ETH and in=WETH (same pair after the WETH mapping) get different keys',
+      !key('in=ETH&out=USDC').startsWith('!') && key('in=ETH&out=USDC') !== key('in=WETH&out=USDC'));
+    // mutant: nativeOut left out of quoteCacheKey -> out=ETH is served the out=WETH answer (no unwrapAfter)
+    check('cache key: out=ETH and out=WETH (same pair after the WETH mapping) get different keys',
+      !key('in=USDC&out=ETH').startsWith('!') && key('in=USDC&out=ETH') !== key('in=USDC&out=WETH'));
+    // mutant: a per-call nonce in the key -> identical requests stop coalescing
+    check('cache key: two parses of the identical request share one key',
+      key('in=ETH&out=USDC') === key('in=ETH&out=USDC'));
+    // Every QuoteParams field is part of the fingerprint: changing any one of them changes the key.
+    const full = parseQuoteParams(new URLSearchParams(`${qs}&in=ETH&out=USDC&exact=1&slippageBps=50&deadlineSec=300`
+      + '&userMinOut=7&version=2&recipient=0x1111111111111111111111111111111111111111'));
+    const bump = (v) => typeof v === 'boolean' ? !v : typeof v === 'bigint' ? v + 1n : typeof v === 'number' ? v + 1
+      : /^0x[0-9a-fA-F]{40}$/.test(v) ? `0x${v.slice(2, 41)}${v[41].toLowerCase() === 'f' ? '0' : 'f'}` : `${v}.0`;
+    const fields = full.ok ? Object.keys(full.params) : [];
+    const blind = fields.filter((f) => quoteCacheKey({ ...full.params, [f]: bump(full.params[f]) }) === quoteCacheKey(full.params));
+    // mutant: any QuoteParams field left out of quoteCacheKey -> named here
+    check(`cache key: every one of the ${fields.length} QuoteParams fields changes the key${blind.length ? ` (blind to: ${blind.join(', ')})` : ''}`,
+      fields.length === 12 && blind.length === 0);
   }
   // ── Input validation: request.chainId in decode is an integer number or a decimal string. ──
   {
