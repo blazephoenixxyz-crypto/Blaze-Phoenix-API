@@ -589,6 +589,42 @@ try {
     check('input: decode request.recipient 0x000…000 -> 400 bad_recipient', (() => { const d = decodeQuote(dreq(Z), '0x'); return !d.ok && d.status === 400 && d.code === 'bad_recipient'; })());
     check('input: decode request.recipient non-zero passes the recipient check', decodeQuote(dreq(R), '0x').code !== 'bad_recipient');
   }
+  // ── Inbound body: counted in bytes as it streams (no content-length when chunked), cut at 512 KiB. ──
+  {
+    const { readJsonBody } = await load('worker/quoteApi.ts');
+    const { handleMcp: mcpH } = await load('worker/mcp.ts');
+    const CAP = 512 * 1024;
+    const enc = new TextEncoder();
+    let cancelled = 0, pulled = 0;
+    // A chunked POST: a stream body, so no content-length header is sent.
+    const post = (bytes, chunk = 16_384, url = 'https://x/api/quote/batch') => { cancelled = 0; pulled = 0; let at = 0;
+      return new Request(url, { method: 'POST', duplex: 'half', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: new ReadableStream({ pull(c) { if (at >= bytes.length) { c.close(); return; } c.enqueue(bytes.slice(at, at + chunk)); at += chunk; pulled = at; }, cancel() { cancelled++; } }) }); };
+    const str = (n, ch = 'a') => enc.encode(`"${ch.repeat(n)}"`);
+    check('inbound body: a chunked request carries no content-length (the case under test)', post(str(1)).headers.get('content-length') === null);
+    // mutant: ceiling off by one (size > cap + 1) -> one byte over parses
+    const atCap = await readJsonBody(post(str(CAP - 2)));
+    check('inbound body: exactly 524,288 bytes parses', atCap.ok === true && atCap.value.length === CAP - 2);
+    const over = await readJsonBody(post(str(CAP - 1)));
+    check('inbound body: 524,289 bytes -> too_large', over.ok === false && over.code === 'too_large');
+    // mutant: back to request.text() -> a chunked 600 KiB body is read whole (no content-length to refuse on)
+    const big = await readJsonBody(post(new Uint8Array(600 * 1024).fill(32)));
+    check('inbound body: a chunked 600 KiB body -> too_large, stream cancelled before the end',
+      big.ok === false && big.code === 'too_large' && cancelled === 1 && pulled <= CAP + 2 * 16_384);
+    // mutant: count characters (text().length) -> 262,145 × "é" is 262,147 chars but 524,292 bytes
+    const multi = await readJsonBody(post(str(CAP / 2 + 1, 'é')));
+    check('inbound body: 512 KiB counted in bytes, not characters (262,145 × é -> too_large)', multi.ok === false && multi.code === 'too_large');
+    const multiOk = await readJsonBody(post(str(CAP / 2 - 1, 'é')));
+    check('inbound body: 262,143 × é (524,288 bytes) parses', multiOk.ok === true && multiOk.value.length === CAP / 2 - 1);
+    const bad = await readJsonBody(post(enc.encode('{"a":')));
+    check('inbound body: malformed JSON under the ceiling -> bad_json, not too_large', bad.ok === false && bad.code === 'bad_json');
+    // A lying content-length under the ceiling does not buy a bigger read.
+    const lie = new Request('https://x/api/quote/batch', { method: 'POST', duplex: 'half', headers: { 'content-length': '10' }, body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array(CAP + 1).fill(32)); c.close(); } }) });
+    check('inbound body: a content-length under the ceiling does not lift it', (await readJsonBody(lie)).code === 'too_large');
+    // /mcp reads through the same reader: a chunked 600 KiB call is a 413, not a parse.
+    const mcpBig = await mcpH(post(new Uint8Array(600 * 1024).fill(32), 16_384, 'https://x/mcp'));
+    check('inbound body: /mcp answers a chunked 600 KiB body with 413', mcpBig.status === 413 && cancelled === 1);
+  }
   // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
   // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
   // that pulls the wrapped token while the request says the native coin is paid.
