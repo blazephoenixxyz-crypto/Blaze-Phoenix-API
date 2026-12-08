@@ -205,7 +205,8 @@ export function callTool(name: string, args: Json): { text: string; isError: boo
     const sp = new URLSearchParams();
     for (const k of Object.keys(QUOTE_PARAMS)) {
       const v = args[k];
-      if (v === undefined || v === null || v === '') continue;
+      // '' is sent, not absent: the REST parser below refuses it as it refuses ?userMinOut= (7413).
+      if (v === undefined || v === null) continue;
       if (k === 'exact' || k === 'usd') {
         const on = v === true || v === 1 || v === 'true' || v === '1';
         if (!on && v !== false && v !== 0 && v !== 'false' && v !== '0') return out({ ok: false, code: 'bad_request', error: `${k} must be true or false` });

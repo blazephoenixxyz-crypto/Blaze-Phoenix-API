@@ -189,7 +189,7 @@ export function parseQuoteParams(searchParams: URLSearchParams): ParseResult {
 
   let recipient: `0x${string}` | undefined;
   const rawRcpt = searchParams.get('recipient');
-  if (rawRcpt) {
+  if (rawRcpt !== null) { // an empty ?recipient= is refused, not read as none
     if (!HEX_ADDR.test(rawRcpt.trim())) return err(400, 'bad_recipient', 'recipient must be a 0x address');
     try { recipient = getAddress(rawRcpt.trim()); } catch { return err(400, 'bad_recipient', 'recipient checksum invalid'); }
     if (/^0x0{40}$/i.test(recipient)) return err(400, 'bad_recipient', 'recipient must not be the zero address');

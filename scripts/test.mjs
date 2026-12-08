@@ -572,6 +572,24 @@ try {
     check('input: find query of 65 characters -> 400 bad_query; 64 reaches the finder',
       q65.status === 400 && (await q65.json()).code === 'bad_query' && seenQ.length === 1 && seenQ[0].length === 64);
   }
+  // ── Input validation: a parameter sent empty is refused, never read as absent (7413). The MCP tool
+  // dropped '' before the REST parser saw it (userMinOut:'' silently lost the caller's floor); the REST
+  // parser read ?recipient= as no recipient. One judge: the REST parser, for both doors. ──
+  {
+    const { callTool: tool } = await load('worker/mcp.ts');
+    const P = { chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000' };
+    const code = (args) => { const r = tool('prepare_quote', args); return r.body.ok === false ? r.body.code : 'ok'; };
+    // mutant: MCP skips '' again -> the empty userMinOut is dropped and the prepare is ok
+    check("input: MCP prepare_quote userMinOut:'' -> bad_min_out (not dropped)", code({ ...P, userMinOut: '' }) === 'bad_min_out');
+    check("input: MCP prepare_quote slippageBps:'' -> bad_slippage", code({ ...P, slippageBps: '' }) === 'bad_slippage');
+    // mutant: REST `if (rawRcpt)` -> an empty recipient reads as none
+    check("input: MCP prepare_quote recipient:'' -> bad_recipient", code({ ...P, recipient: '' }) === 'bad_recipient');
+    const rest = prepareFromParams(new URLSearchParams('chain=base&in=WETH&out=USDC&amountIn=1000000000000000000&recipient='));
+    check('input: REST ?recipient= (empty) -> 400 bad_recipient', !rest.ok && rest.status === 400 && rest.code === 'bad_recipient');
+    // Over-tightening pin: null is absent twice over (the skip and the string/number/boolean filter), so
+    // dropping one clause alone is an equivalent mutant (logged); both together turn null into 'null'.
+    check('input: MCP prepare_quote userMinOut:null and recipient:undefined stay absent', code({ ...P, userMinOut: null, recipient: undefined }) === 'ok');
+  }
   // ── Input validation: decode never pairs previewAndEncode with nativeIn (registry holding a Base 2.0.0 set). ──
   // The Quoter encodes a token-in swap with value 0, so a request edited to carry both would get a tx
   // that pulls the wrapped token while the request says the native coin is paid.
