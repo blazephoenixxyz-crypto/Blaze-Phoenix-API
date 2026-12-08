@@ -48,6 +48,7 @@ import { withBuilderCode } from '../src/lib/builderCode';
 import { attachUsdOut, decodeUsd, prepareUsd } from './usd';
 import { SITE } from '../src/config/site';
 import { resolveSymbolViaDex, SYMBOLISH, type ResolvedSymbol } from '../src/lib/symbolResolve';
+import { readJsonCapped, UPSTREAM_REDIRECT } from '../src/lib/upstream';
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -265,6 +266,7 @@ async function ethCall(
       const res = await fetch(rpc, {
         method: 'POST',
         signal: ctrl.signal,
+        redirect: UPSTREAM_REDIRECT,
         // Our keyed endpoints (Alchemy/dRPC) are origin-locked to the site
         // domain, so the worker presents the site origin to pass that lock.
         headers: {
@@ -277,7 +279,7 @@ async function ethCall(
         }),
       });
       if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
-      const body = (await res.json()) as {
+      const body = (await readJsonCapped(res)) as {
         result?: `0x${string}`;
         error?: { message?: string; data?: `0x${string}` };
       };
@@ -936,6 +938,7 @@ export async function rpcJson(chainId: SupportedChainId, method: string, params:
       const res = await fetch(rpc, {
         method: 'POST',
         signal: ctrl.signal,
+        redirect: UPSTREAM_REDIRECT,
         headers: {
           'content-type': 'application/json',
           origin: 'https://blazephoenix.xyz',
@@ -944,7 +947,7 @@ export async function rpcJson(chainId: SupportedChainId, method: string, params:
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       });
       if (!res.ok) { await res.body?.cancel().catch(() => {}); continue; }
-      const body = (await res.json()) as { result?: unknown };
+      const body = (await readJsonCapped(res)) as { result?: unknown };
       if (body.result !== undefined) return body.result;
     } catch { /* next endpoint */ } finally { clearTimeout(timer); }
   }

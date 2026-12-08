@@ -542,6 +542,113 @@ try {
         await run(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
       // mutant: drop the body cancel before returning undefined in resolveSymbolViaDex
       check('upstream: resolveSymbolViaDex cancels the body of a non-2xx DexScreener answer', await run(() => resolveSymbolViaDex(8453, 'PEPE')));
+      // mutant: drop the body cancel on !res.ok in verify.ts rpcJson -> each refused endpoint's body stays open
+      const { handleVerify: hv } = await load('worker/verify.ts');
+      const vf = JSON.stringify({ facts: [{ id: 'f1', claim: 'c', proof: "cast call 0x1111111111111111111111111111111111111111 'totalSupply()(uint256)' --rpc-url https://mainnet.base.org" }] });
+      check('upstream: /api/verify cancels the body of every non-2xx RPC answer it skips',
+        await run(() => hv(new URL('https://blazephoenix.xyz/api/verify?fact=f1'), { ASSETS: { fetch: async () => new Response(vf, { status: 200 }) } })));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    // The deploy hook's answer is reported by its status alone: the body is never read (any size, any text) and is cancelled.
+    {
+      const { default: worker } = await load('worker/index.ts');
+      const realLog = console.log;
+      const realError = console.error;
+      const hook = async (status) => {
+        let pulled = 0;
+        let shut = 0;
+        const lines = [];
+        globalThis.fetch = async () => new Response(new ReadableStream({
+          pull(c) { pulled++; c.enqueue(new TextEncoder().encode('HOOKBODY-91c')); c.close(); },
+          cancel() { shut++; },
+        }, { highWaterMark: 0 }), { status });
+        console.log = (...a) => { lines.push(a.join(' ')); };
+        console.error = (...a) => { lines.push(`error: ${a.join(' ')}`); };
+        const pending = [];
+        try {
+          await worker.scheduled({ cron: '0 */6 * * *', scheduledTime: 0 }, { DEPLOY_HOOK_URL: 'https://hook.invalid/x' }, { waitUntil(p) { pending.push(p); } });
+          await Promise.all(pending);
+        } finally {
+          globalThis.fetch = realFetch;
+          console.log = realLog;
+          console.error = realError;
+        }
+        return { lines, pulled, shut };
+      };
+      const bad = await hook(500);
+      const ok = await hook(200);
+      // mutant: restore `await r.text()` in the deploy hook log -> the body is read and logged
+      check('upstream: a non-2xx deploy hook answer is logged by its status alone, its body never read',
+        bad.lines.length === 1 && bad.lines[0] === 'deploy hook -> 500' && bad.pulled === 0);
+      // mutant: drop `r.body?.cancel()` in the deploy hook -> the answer's body stays open
+      check('upstream: the deploy hook cancels the body of its answer, 2xx or not',
+        bad.shut === 1 && ok.shut === 1 && ok.pulled === 0 && ok.lines.length === 1 && ok.lines[0] === 'deploy hook -> 200 queued');
+    }
+  }
+  // ── Upstream calls: an answer is read with a byte ceiling (4,000,000 B, as the Hermes plugin), and
+  //    a redirect is never followed. Past the ceiling the stream is cancelled and the caller moves on. ──
+  {
+    const { readJsonCapped, MAX_UPSTREAM_BYTES } = await load('src/lib/upstream.ts');
+    const { rpcJson: rpcJ, handleQuoteFirstParty: fpq } = await load('worker/quoteApi.ts');
+    const { resolveSymbolViaDex } = await load('src/lib/symbolResolve.ts');
+    const { handleVerify } = await load('worker/verify.ts');
+    const enc = new TextEncoder();
+    const bytesStream = (parts, onCancel = () => {}) => new ReadableStream({
+      pull(c) { const p = parts.shift(); if (p === undefined) c.close(); else c.enqueue(p); }, cancel: onCancel });
+    const capped = async (text, cap, split = 1) => {
+      const b = enc.encode(text); const parts = []; for (let i = 0; i < b.length; i += split) parts.push(b.slice(i, i + split));
+      let cancelled = false;
+      try { return { v: await readJsonCapped(new Response(bytesStream(parts, () => { cancelled = true; })), cap), cancelled }; }
+      catch { return { threw: true, cancelled }; }
+    };
+    check('upstream cap: the ceiling is 4,000,000 bytes', MAX_UPSTREAM_BYTES === 4_000_000);
+    // mutant: ceiling off by one (size > cap + 1) -> a body one byte over parses
+    const atCap = await capped('"abcdef"', 8);
+    const overCap = await capped('"abcdefg"', 8);
+    check('upstream cap: a body of exactly the ceiling parses', atCap.v === 'abcdef');
+    // mutant: drop the reader cancel past the ceiling -> the stream is left open
+    check('upstream cap: one byte over the ceiling throws and cancels the stream', overCap.threw === true && overCap.cancelled === true);
+    // mutant: count characters instead of bytes -> "éé" (4 chars, 6 bytes) passes a 5-byte ceiling. The body
+    // arrives as one chunk too: split byte by byte, a per-chunk character count equals the byte count.
+    const bySplit = [];
+    for (const split of [1, Infinity]) bySplit.push((await capped('"éé"', 5, split)).threw === true && (await capped('"éé"', 6, split)).v === 'éé');
+    check('upstream cap: the ceiling counts bytes, not characters', bySplit.length === 2 && bySplit.every(Boolean));
+
+    // Every upstream reader in the worker: an answer that streams past the ceiling is cut there.
+    const realFetch = globalThis.fetch;
+    const CHUNK = 65_536; // the stream pulls one chunk ahead of the reader, so a capped read pulls at most cap + 2 chunks
+    let sent = 0, cancelled = 0, maxPulled = 0;
+    const redirects = new Set();
+    const endless = () => { let pulled = 0; return new ReadableStream({
+      pull(c) {
+        if (pulled > MAX_UPSTREAM_BYTES + 16 * CHUNK) { c.close(); return; } // the test's own stop: a reader with no ceiling ends here
+        pulled += CHUNK; maxPulled = Math.max(maxPulled, pulled); c.enqueue(new Uint8Array(CHUNK).fill(32));
+      },
+      cancel() { cancelled++; } }); };
+    globalThis.fetch = async (_u, init) => { sent++; redirects.add(init?.redirect); return new Response(endless(), { status: 200 }); };
+    const cut = async (f) => { sent = 0; cancelled = 0; maxPulled = 0; try { await f(); } catch { /* counted below */ }
+      return sent > 0 && cancelled === sent && maxPulled <= MAX_UPSTREAM_BYTES + 2 * CHUNK; };
+    const facts = JSON.stringify({ facts: [{ id: 'f1', claim: 'c', proof: "cast call 0x1111111111111111111111111111111111111111 'totalSupply()(uint256)' --rpc-url https://mainnet.base.org" }] });
+    const assets = (body) => ({ ASSETS: { fetch: async () => new Response(body, { status: 200 }) } });
+    try {
+      // mutant: rpcJson back on res.json() -> the whole stream is read
+      check('upstream cap: rpcJson stops each endpoint\'s answer at the ceiling and cancels it', await cut(() => rpcJ(8453, 'eth_blockNumber', [])));
+      // mutant: ethCall back on res.json() -> the whole stream is read
+      check('upstream cap: the first-party quote stops each eth_call answer at the ceiling and cancels it',
+        await cut(() => fpq(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=1000000`))));
+      // mutant: resolveSymbolViaDex back on res.json()
+      check('upstream cap: resolveSymbolViaDex stops a DexScreener answer at the ceiling and cancels it', await cut(() => resolveSymbolViaDex(8453, 'PEPE')));
+      // mutant: verify.ts rpcJson back on res.json()
+      check('upstream cap: /api/verify stops each RPC answer at the ceiling and cancels it',
+        await cut(() => handleVerify(new URL('https://blazephoenix.xyz/api/verify?fact=f1'), assets(facts))));
+      // mutant: facts.json back on factsRes.json(), or the over-ceiling throw left uncaught
+      const factsCut = await (async () => { cancelled = 0; maxPulled = 0; try { return await handleVerify(new URL('https://blazephoenix.xyz/api/verify'), assets(endless())); } catch { return null; } })();
+      check('upstream cap: /api/verify answers 500 facts_unreadable for a facts.json past the ceiling, stream cancelled',
+        factsCut?.status === 500 && (await factsCut.json()).code === 'facts_unreadable' && cancelled === 1 && maxPulled <= MAX_UPSTREAM_BYTES + 2 * CHUNK);
+      // mutant: any upstream fetch without redirect: 'manual' -> a 3xx is followed to wherever it points
+      check('upstream: every upstream fetch above sets redirect: \'manual\' (never follows a 3xx)',
+        redirects.size === 1 && redirects.has('manual'));
     } finally {
       globalThis.fetch = realFetch;
     }

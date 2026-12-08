@@ -331,9 +331,8 @@ export default {
     ctx.waitUntil(
       fetch(hook, { method: 'POST' })
         .then(async (r) => {
-          console.log(
-            `deploy hook -> ${r.status}${r.ok ? ' queued' : ` ${await r.text()}`}`,
-          );
+          await r.body?.cancel(); // the status is the report; the body (any size, any text) is never read
+          console.log(`deploy hook -> ${r.status}${r.ok ? ' queued' : ''}`);
         })
         .catch((e) => {
           console.error('deploy hook failed', e);
