@@ -40,7 +40,7 @@ import { BLOCK_TIME_SEC } from '../src/config/blockTime';
 import { keyedRpcs } from './providerKeys';
 import { isV2, DEPLOYMENTS } from '../src/config/deployments';
 import {
-  prepareQuote, decodeQuote, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
+  prepareQuote, decodeQuote, exactNetOut, registryDocument, phoenixChecks, isUint256Str, hexQuantity, RPC_REQUIRED_MESSAGE, TX_SCOPE, type Preview,
   minOutFor, DEFAULT_SLIPPAGE_BPS,
 } from './codec';
 import { resolveChainParam } from '../src/lib/chainAlias';
@@ -781,7 +781,8 @@ async function execQuote(p: QuoteParams): Promise<{ status: number; body: Record
         tokenIn: p.tokenIn,
         tokenOut: p.tokenOut,
         amountIn: p.amountIn.toString(),
-        amountOut: exactOut.toString(),
+        // Net of the protocol fee, as on every path: 1.x returns the gross dry-run total.
+        amountOut: exactNetOut(CHAINS[p.chainId].protocolVersion, exactOut).toString(),
         route: jsonSafe(route),
         wrapRequired: p.nativeIn,
         meta: { quotedAt: Date.now(), latencyMs, rpcTried: call.rpcTried, rpc: 'first-party' },

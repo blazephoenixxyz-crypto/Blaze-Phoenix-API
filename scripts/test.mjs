@@ -333,6 +333,22 @@ try {
     check('first-party quote: userMinOut = floor + 1 -> signs userMinOut (the caller\'s minimum is kept)',
       (await fpAt(`${fpR}&userMinOut=${FLOOR + 1n}`)).min === FLOOR + 1n);
     check('first-party quote: slippageBps=0 -> signs netOut', (await fpAt(`${fpR}&slippageBps=0`)).min === honest.netOut);
+    // The first-party exact quote on 1.x: the Quoter returns the gross dry-run total; amountOut is net
+    // of the fee, as on the decode (one producer, exactNetOut).
+    // mutant: amountOut: exactOut.toString() in execQuote -> the 1.x gross total is published as net
+    {
+      globalThis.fetch = async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1,
+        result: encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, live.totalOut] }) }), { status: 200 });
+      try {
+        const bx = await (await handleQuoteFirstParty(new URL(`https://blazephoenix.xyz/api/quote?chain=base&in=${base.weth}&out=${base.usdc}&amountIn=${ONE}&exact=1`))).json();
+        const dx = decodeQuote({ ...req1, fn: 'previewPlanExact' },
+          encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, live.totalOut] }));
+        check('first-party exact 1.x: amountOut is the gross total less the fee, the decode\'s own figure',
+          bx.ok === true && bx.mode === 'exact' && bx.amountOut === (T - feeOf(T, up)).toString() && dx.ok && bx.amountOut === dx.body.amountOut);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    }
     check('first-party quote: slippageBps=200 -> signs effectiveMinOut (never under it)',
       (await fpAt(`${fpR}&slippageBps=200`)).min === honest.effectiveMinOut);
   }
@@ -356,15 +372,44 @@ try {
     };
     const req2 = { ...req1, version: '2.0.0', tokenOut: AERO };
     const after = X - feeOf(X, up);
-    check('preview 2.x: the fee charged once -> decodes', decode(preview(two, pack(two, up)), req2).ok);
-    check('preview 2.x: the fee charged on every hop -> decodes', decode(preview(two, pack(two, up, 2)), req2).ok);
+    // The charge count is the Quoter's own answer in the result: bridgeUsed names the anchor hop's
+    // input (one charge), or is zero when no hop's input is a bridge (every hop pays).
+    // mutant: accept either count again ([feeCharged(1), feeCharged(n)]) -> the two refusals below decode
+    const anchored = (scalars) => ({ ...preview(two, scalars), bridgeUsed: base.usdc });
+    check('preview 2.x: anchored on a bridge, the fee charged once -> decodes', decode(anchored(pack(two, up)), req2).ok);
+    check('preview 2.x: no bridge, the fee charged on every hop -> decodes', decode(preview(two, pack(two, up, 2)), req2).ok);
+    check('preview 2.x: anchored on a bridge, the fee charged on every hop -> result_mismatch',
+      refused(anchored(pack(two, up, 2)), /protocolFee/, req2));
+    check('preview 2.x: no bridge, the fee charged once -> result_mismatch', refused(preview(two, pack(two, up)), /protocolFee/, req2));
     check('preview 2.x: a buffer at the 10 bps cap -> decodes',
-      decode(preview(two, { ...pack(two, up), safetyBuffer: up(after * 10n), netOut: after - up(after * 10n) }), req2).ok);
+      decode(anchored({ ...pack(two, up), safetyBuffer: up(after * 10n), netOut: after - up(after * 10n) }), req2).ok);
     check('preview 2.x: no fee -> result_mismatch', refused(preview(two, derive(X, 0n, two, up)), /protocolFee/, req2));
     check('preview 2.x: a buffer above the 10 bps cap -> result_mismatch',
-      refused(preview(two, { ...pack(two, up), safetyBuffer: up(after * 11n), netOut: after - up(after * 11n) }), /safetyBuffer/, req2));
+      refused(anchored({ ...pack(two, up), safetyBuffer: up(after * 11n), netOut: after - up(after * 11n) }), /safetyBuffer/, req2));
     check('preview 2.x: a buffer under the legs\' share -> result_mismatch',
-      refused(preview(two, { ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
+      refused(anchored({ ...pack(two, up), safetyBuffer: 0n, netOut: after }), /safetyBuffer/, req2));
+    // Exact, 2.x single hop. The Router takes the fee off the OUTPUT only on a direct route into a
+    // bridge; otherwise it takes it off the INPUT and the venue prices the rest, which on a concave
+    // curve pays more than the total less the fee. The route keeps the gross total either way and
+    // exactOut is the Quoter's net. Accepted: (total less the fee less one fee, total]; amountOut is
+    // exactOut itself, with no gross/fee breakdown the decode cannot know.
+    // mutant: ceiling back to `want` (the total less the fee) -> an input-charged hop is refused
+    // mutant: publish gross - fee on a 2.x single hop -> amountOut is not exactOut
+    {
+      const reqX2 = { ...req1, version: '2.0.0', fn: 'previewPlanExact' };
+      const exact2 = (out) => decodeQuote(reqX2,
+        encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...live, singleOut: live.totalOut }, out] }));
+      const want = T - feeOf(T, up);
+      const okAt = (out) => { const d = exact2(out); return d.ok && d.body.amountOut === out.toString() && d.body.grossAmountOut === undefined; };
+      check('exact 2.x single hop: output-charged (total less the fee) -> decodes, amountOut = exactOut', okAt(want));
+      check('exact 2.x single hop: a few wei under the total less the fee -> decodes, amountOut = exactOut (not gross - fee)', okAt(want - 3n));
+      check('exact 2.x single hop: input-charged, one wei above the total less the fee -> decodes', okAt(want + 1n));
+      check('exact 2.x single hop: input-charged, at the gross total -> decodes', okAt(T));
+      check('exact 2.x single hop: one wei above the gross total -> result_mismatch',
+        (() => { const d = exact2(T + 1n); return !d.ok && d.code === 'result_mismatch' && /exactOut/.test(d.message); })());
+      check('exact 2.x single hop: a whole extra fee under the total less the fee -> result_mismatch',
+        (() => { const d = exact2(want - feeOf(want, up)); return !d.ok && d.code === 'result_mismatch'; })());
+    }
   } finally {
     Object.assign(set2, saved);
   }

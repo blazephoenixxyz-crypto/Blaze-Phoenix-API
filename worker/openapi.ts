@@ -34,7 +34,7 @@ const QUOTE_SCHEMA = {
     },
     grossAmountOut: {
       type: 'string',
-      description: 'output before the protocol fee (same as quote.grossOut); amountOut + quote.protocolFee. Absent on a 2.x exact multi-hop quote, where the fee is taken on the anchor hop\'s input (quote.feeTakenOn) and every figure is already net',
+      description: 'output before the protocol fee (same as quote.grossOut); amountOut + quote.protocolFee. Absent on a 2.x exact quote: amountOut is the Quoter\'s net figure, the fee taken where the Router takes it (quote.feeTakenOn: the anchor hop\'s input on a multi-hop route; on a single hop the output when it ends in a bridge, else the input)',
     },
     quote: {
       type: 'object',
