@@ -1,7 +1,7 @@
 // Checks that need no network, no key and no build: source checks, then the worker modules
 // themselves, transpiled in-process by the TypeScript compiler from devDependencies.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -540,7 +540,7 @@ try {
       refusals.every((r) => r.status === 405 && r.body?.ok === false && r.body.code === 'method_not_allowed' && typeof r.body.error === 'string'));
     // The invariant behind both: no JSON envelope with ok: false is written without a code.
     const uncoded = [];
-    for (const f of ['worker/index.ts', 'worker/mcp.ts', 'worker/quoteApi.ts', 'worker/verify.ts', 'worker/codec.ts', 'worker/usd.ts']) {
+    for (const f of readdirSync(join(root, 'worker')).filter((x) => x.endsWith('.ts')).map((x) => `worker/${x}`)) {
       const src = read(f);
       for (const m of src.matchAll(/ok: false(?! as const)/g)) {
         const obj = src.slice(m.index, src.indexOf('}', m.index));
@@ -1490,6 +1490,8 @@ try {
       declares(batchVar, batchBody) && batchVar.required.every((k) => k in batchBody)
       && batchVar.properties.results.items.oneOf.some((v) => JSON.stringify(v.required) === '["ok","code","error"]')
       && Object.keys(batchBody.results[0]).every((k) => ['ok', 'code', 'error'].includes(k)));
+    // mutant: drop recipient (or deadline) from QUOTE_SCHEMA -> the decode answers a key its schema does not declare
+    check('openapi: decode 200 quote variant declares the tx siblings recipient and deadline', !!quoteVar && 'recipient' in quoteVar.properties && 'deadline' in quoteVar.properties);
     const amountPattern = new RegExp(OPENAPI.paths['/api/quote'].get.parameters.find((q) => q.name === 'amountIn').schema.pattern);
     const MAX_IN = (1n << 128n) - 1n;
     const prepAmount = (a) => prepareFromParams(new URLSearchParams({ chain: 'base', in: 'WETH', out: 'USDC', amountIn: a }));

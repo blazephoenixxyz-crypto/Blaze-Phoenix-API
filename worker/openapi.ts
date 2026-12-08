@@ -100,6 +100,8 @@ const QUOTE_SCHEMA = {
       },
     },
     minOut: { type: 'string', description: 'minimum encoded in tx: the greatest of your userMinOut, netOut − slippage and the on-chain floor' },
+    recipient: { type: 'string', description: 'with tx: the address the calldata pays (the prepared request.recipient)' },
+    deadline: { type: 'string', description: 'with tx: the unix deadline encoded in the calldata (the prepared request.deadline)' },
     entry: { type: 'string', enum: ['swapExactIn', 'swapExactInNative'] },
     encodedBy: { type: 'string', enum: ['quoter', 'site'] },
     approval: { type: 'object', description: 'ERC-20 input: approve the Router for tokenIn before sending tx' },
