@@ -453,6 +453,41 @@ try {
     } finally {
       globalThis.fetch = realFetch;
     }
+    // The deploy hook's answer is reported by its status alone: the body is never read (any size, any text) and is cancelled.
+    {
+      const { default: worker } = await load('worker/index.ts');
+      const realLog = console.log;
+      const realError = console.error;
+      const hook = async (status) => {
+        let pulled = 0;
+        let shut = 0;
+        const lines = [];
+        globalThis.fetch = async () => new Response(new ReadableStream({
+          pull(c) { pulled++; c.enqueue(new TextEncoder().encode('HOOKBODY-91c')); c.close(); },
+          cancel() { shut++; },
+        }, { highWaterMark: 0 }), { status });
+        console.log = (...a) => { lines.push(a.join(' ')); };
+        console.error = (...a) => { lines.push(`error: ${a.join(' ')}`); };
+        const pending = [];
+        try {
+          await worker.scheduled({ cron: '0 */6 * * *', scheduledTime: 0 }, { DEPLOY_HOOK_URL: 'https://hook.invalid/x' }, { waitUntil(p) { pending.push(p); } });
+          await Promise.all(pending);
+        } finally {
+          globalThis.fetch = realFetch;
+          console.log = realLog;
+          console.error = realError;
+        }
+        return { lines, pulled, shut };
+      };
+      const bad = await hook(500);
+      const ok = await hook(200);
+      // mutant: restore `await r.text()` in the deploy hook log -> the body is read and logged
+      check('upstream: a non-2xx deploy hook answer is logged by its status alone, its body never read',
+        bad.lines.length === 1 && bad.lines[0] === 'deploy hook -> 500' && bad.pulled === 0);
+      // mutant: drop `r.body?.cancel()` in the deploy hook -> the answer's body stays open
+      check('upstream: the deploy hook cancels the body of its answer, 2xx or not',
+        bad.shut === 1 && ok.shut === 1 && ok.pulled === 0 && ok.lines.length === 1 && ok.lines[0] === 'deploy hook -> 200 queued');
+    }
   }
   // ── Upstream calls: an answer is read with a byte ceiling (4,000,000 B, as the Hermes plugin), and
   //    a redirect is never followed. Past the ceiling the stream is cancelled and the caller moves on. ──
