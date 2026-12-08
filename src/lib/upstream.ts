@@ -10,23 +10,38 @@ export const MAX_UPSTREAM_BYTES = 4_000_000;
  *  ('manual', not 'error': Workers without the fetch_redirect_error flag throw on 'error'.) */
 export const UPSTREAM_REDIRECT = 'manual' as const;
 
-export async function readJsonCapped(res: Response, cap: number = MAX_UPSTREAM_BYTES): Promise<unknown> {
-  if (!res.body) throw new Error('upstream answer has no body');
-  const reader = res.body.getReader();
+/** A body read past its ceiling: the stream was cancelled at the first chunk over it. */
+export class BodyOverCap extends Error {
+  constructor(readonly cap: number) { super(`body over ${cap} bytes`); }
+}
+
+/** The one byte-counting reader, for upstream answers and inbound requests alike: counts bytes as
+ *  they arrive and, past `cap`, cancels the stream and throws BodyOverCap (a read failure throws
+ *  as it is). The ceiling has no default: each caller names its own (inbound and upstream bodies
+ *  are different questions). A null stream is an empty body. */
+export async function readBytesCapped(body: ReadableStream<Uint8Array> | null, cap: number): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > cap) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`upstream answer over ${cap} bytes`);
+  if (body) {
+    const reader = body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > cap) {
+        await reader.cancel().catch(() => {});
+        throw new BodyOverCap(cap);
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
   }
   const bytes = new Uint8Array(size);
   let at = 0;
   for (const c of chunks) { bytes.set(c, at); at += c.byteLength; }
-  return JSON.parse(new TextDecoder().decode(bytes));
+  return bytes;
+}
+
+export async function readJsonCapped(res: Response, cap: number = MAX_UPSTREAM_BYTES): Promise<unknown> {
+  if (!res.body) throw new Error('upstream answer has no body');
+  return JSON.parse(new TextDecoder().decode(await readBytesCapped(res.body, cap)));
 }

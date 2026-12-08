@@ -48,7 +48,7 @@ import { withBuilderCode } from '../src/lib/builderCode';
 import { attachUsdOut, decodeUsd, prepareUsd } from './usd';
 import { SITE } from '../src/config/site';
 import { resolveSymbolViaDex, SYMBOLISH, type ResolvedSymbol } from '../src/lib/symbolResolve';
-import { readJsonCapped, UPSTREAM_REDIRECT } from '../src/lib/upstream';
+import { BodyOverCap, readBytesCapped, readJsonCapped, UPSTREAM_REDIRECT } from '../src/lib/upstream';
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -613,10 +613,15 @@ export const MAX_PREPARE_BATCH = 32;
 export async function readJsonBody(request: Request): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
   const len = Number(request.headers.get('content-length') ?? 0);
   if (len > MAX_BODY_BYTES) return { ok: false, code: 'too_large', message: `body over ${MAX_BODY_BYTES} bytes` };
-  let text: string;
-  try { text = await request.text(); } catch { return { ok: false, code: 'bad_json', message: 'unreadable body' }; }
-  if (text.length > MAX_BODY_BYTES) return { ok: false, code: 'too_large', message: `body over ${MAX_BODY_BYTES} bytes` };
-  try { return { ok: true, value: JSON.parse(text) }; } catch { return { ok: false, code: 'bad_json', message: 'body is not valid JSON' }; }
+  // The content-length is the sender's claim (absent when chunked): the bytes are counted as
+  // they arrive, and past the ceiling the stream is cancelled, not buffered to the end.
+  let bytes: Uint8Array;
+  try { bytes = await readBytesCapped(request.body, MAX_BODY_BYTES); } catch (e) {
+    return e instanceof BodyOverCap
+      ? { ok: false, code: 'too_large', message: `body over ${MAX_BODY_BYTES} bytes` }
+      : { ok: false, code: 'bad_json', message: 'unreadable body' };
+  }
+  try { return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) }; } catch { return { ok: false, code: 'bad_json', message: 'body is not valid JSON' }; }
 }
 
 // ── GET /api/quote — the old relay, retired: answers with what to run instead ──
