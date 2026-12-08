@@ -372,7 +372,10 @@ try {
     const chained = (hopIn, legIn) => ({ ...two, hops: [two.hops[0], { ...two.hops[1], amountIn: hopIn, legs: [leg(6, legIn, X)] }] });
     const req1x = { ...req1, tokenOut: AERO };
     for (const [v, rq, round] of [['1.x', req1x, down], ['2.x', req2, up]]) {
-      const pv = (hopIn, legIn) => { const r = chained(hopIn, legIn); return preview(r, pack(r, round)); };
+      // 2.x: the route is anchored on a bridge (hop 1's input, USDC), so the Router charges the fee once,
+      // the frame pack() builds; with bridgeUsed zero every hop pays and the fee check would refuse first.
+      const anchor = (p) => (v === '2.x' ? { ...p, bridgeUsed: base.usdc } : p);
+      const pv = (hopIn, legIn) => { const r = chained(hopIn, legIn); return anchor(preview(r, pack(r, round))); };
       const over = (hopIn, legIn) => refused(pv(hopIn, legIn), /hop 1 spends more than hop 0 delivers/, rq);
       // mutant: drop the chain check in previewMismatches -> hop 1 spends twice what hop 0 delivered and decodes
       check(`preview ${v}: hop 1 spending 2x hop 0's output (amountIn and legs) -> result_mismatch`, over(2n * T, 2n * T));
@@ -392,7 +395,7 @@ try {
       const three = (hopIn) => {
         const r = { ...two, totalOut: Y, singleOut: Y, singleOutFloor: (Y * 99n) / 100n,
           hops: [...two.hops, { tokenIn: AERO, tokenOut: OUT3, amountIn: hopIn, expectedOut: Y, legs: [leg(7, hopIn, Y)] }] };
-        return preview(r, pack(r, round));
+        return anchor(preview(r, pack(r, round)));
       };
       check(`preview ${v}: three hops, hop 2 spending hop 1's output + 1 wei -> result_mismatch, exactly it -> decodes`,
         refused(three(X + 1n), /hop 2 spends more than hop 1 delivers/, { ...rq, tokenOut: OUT3 }) && decode(three(X), { ...rq, tokenOut: OUT3 }).ok);
