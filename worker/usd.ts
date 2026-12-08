@@ -323,6 +323,8 @@ function measureLeg(res: Res, spec: LegSpec): Leg {
   // The same spend bound as a decoded quote: hop 0 may commit less than the leg amount, never more.
   if (overspends(pv.route, spec.amountIn)) return { reason: 'route spends more than the leg amount' };
   if (pv.netOut === 0n) return { reason: 'netOut is 0' };
+  // The Quoter's own verdict: a route it says cannot execute measures nothing, whatever netOut it shows.
+  if (!pv.canExecute) return { reason: 'the Quoter says this route cannot execute now' };
   return { out: pv.netOut, route: pv.route };
 }
 
