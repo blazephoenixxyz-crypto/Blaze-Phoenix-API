@@ -9,8 +9,8 @@ export { STAKING_ABI, STAKING_ABI_SOURCE_REVISION } from './staking.generated';
 
 // Immutable parameters from the contract (constants). Known ahead of deploy.
 export const STAKING_PARAMS = {
-  totalEmission: '180,000,000',
-  emissionYears: 7,
+  totalEmission: '135,000,000',
+  emissionYears: 8,
   maxStakePerWallet: '30,000,000',
   lockMinDays: 90,
   lockMaxDays: 2555,
