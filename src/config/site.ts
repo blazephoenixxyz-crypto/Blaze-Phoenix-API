@@ -55,7 +55,7 @@ export const SITE = {
     sdk: 'https://github.com/blazephoenixxyz-crypto/SDK',
     sdkInstall: 'npm i viem github:blazephoenixxyz-crypto/SDK',
   },
-  airdropSupply: '130,000,000',
+  airdropSupply: '50,000,000',
   // Documents live in /public/docs. Drop a newer build at the same path to update.
   docs: {
     whitepaper: '/docs/BlazePhoenix_Whitepaper.pdf',
