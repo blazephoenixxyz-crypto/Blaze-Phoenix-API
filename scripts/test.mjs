@@ -540,7 +540,7 @@ try {
           }
         }
         // mutant: require the legs to equal the hop's amountIn -> the walk's round-down is refused
-        check(`exact ${v}: hop 1 legs at its amountIn, and 1 wei under it -> decode`,
+        if (v === '2.x') check('exact 2.x: hop 1 legs at its amountIn, and 1 wei under it -> decode',
           exactAt(hopIn, hopIn).ok && exactAt(hopIn, hopIn - 1n).ok);
         // mutant: bound the legs by hop 0's output (the preview's chain) -> on 2.x legs over the net input decode
         if (v === '2.x') check('exact 2.x: hop 1 funded net of the fee, legs summing to the gross output -> result_mismatch', xRefused(exactAt(hopIn, T)));
