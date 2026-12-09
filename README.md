@@ -117,23 +117,25 @@ npm test
 
 ## What differs from the deployed source
 
-This tree was copied from the production source at commit `4ffce4b` of the private
-site repository. Four things differ, and nothing else under `worker/` and `src/`:
+Measured on 9 December 2026 (19:37 UTC): the `tools/list` answer of the hosted MCP
+(`POST https://blazephoenix.xyz/mcp`) compared with `MCP_TOOLS` in `worker/mcp.ts`.
+This compares the MCP tool list only. The measured differences:
 
-1. **Provider keys are empty.** `ALCHEMY_KEYS` and `DRPC_KEY` in
-   `src/config/chains.ts` are blank. The production values are API credentials,
-   injected at deploy time.
-2. **Comments only.** The header comments of `worker/requestClass.ts` are in
-   English, and one comment in `worker/index.ts` is shortened. No code changed.
-3. **Not part of this API.** The website UI and the Telegram handler live in the
-   site repository.
-4. **One parameter description.** The `exact` parameter of the MCP quote tools in
-   `worker/mcp.ts` says what `previewPlanExact` measures: each concentrated leg on its
-   own pool, with no tokens moved, so a token's own transfer fee is tested by simulating
-   the swap from the holder.
+1. **Tool count.** The hosted MCP lists 6 tools and `worker/mcp.ts` lists 5.
+   `find_token` is served by the hosted MCP only.
+2. **`prepare_quote`.** The tool description differs: in preview mode the hosted one
+   also returns `crossCheck`, a second eth_call whose result goes to `decode_quote` as
+   `exactResult`.
+   `crossCheck` is in the hosted output schema only. The descriptions of `in`, `out`,
+   `recipient`, `slippageBps`, `userMinOut` and `exact` differ. Only this tree's `in`
+   and `out` say "BZPX: coming soon, pass a token address".
+3. **`decode_quote`.** The tool description differs. The input `exactResult` and the
+   output `amountOutBasis` are in the hosted schemas only.
+4. **The other three tools.** `decode_usd_value`, `get_deployments` and `get_abi` are
+   identical: name, description and schemas.
 
-With comments stripped, the only remaining differences are the two empty key
-values and the parameter description above.
+Provider keys are blank in this tree (`ALCHEMY_KEYS` and `DRPC_KEY` in
+`src/config/chains.ts`).
 
 ## Security
 

@@ -500,6 +500,51 @@ try {
       check(`preview ${v}: hop 1 committing 1 wei under hop 0's output -> decodes`, decode(pv(T - 1n, T - 1n), rq).ok);
       check(`preview ${v}: hop 1 committing hop 0's output less the fee -> decodes`,
         decode(pv(T - feeOf(T, up), T - feeOf(T, up)), rq).ok);
+      // Hop continuity on the exact pass (5178). The 2.x Quoter's exact walk funds hop i with `carry`
+      // (hop i-1's output, less the fee where the Router takes it there) and splits it over the
+      // legs by their own sum, rounding down: the legs never commit more than their hop's amountIn.
+      {
+        const rqX = { ...rq, fn: 'previewPlanExact' };
+        const exactAt = (hopIn, legIn) => { const r = chained(hopIn, legIn);
+          return decodeQuote(rqX, encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...r, singleOut: r.totalOut }, r.totalOut] })); };
+        const xRefused = (d) => !d.ok && d.code === 'result_mismatch' && /hop 1 legs spend more than its amountIn/.test(d.message);
+        const hopIn = v === '2.x' ? T - feeOf(T, up) : T;
+        // The bound is enforced for 2.x answers; a 1.x answer decodes as it did before it.
+        // mutant: drop the legs' bound in exactMismatches -> on 2.x legs 1 wei over the hop's amountIn decode
+        // mutant: drop the 2.x gate on the legs' bound -> on 1.x legs 1 wei over the hop's amountIn are refused
+        if (v === '2.x') check('exact 2.x: hop 1 legs summing 1 wei over its amountIn -> result_mismatch', xRefused(exactAt(hopIn, hopIn + 1n)));
+        else check('exact 1.x: hop 1 legs summing 1 wei over its amountIn -> decodes (no 2.x bound)', exactAt(hopIn, hopIn + 1n).ok);
+        // Hop 0 under the same bound. The legs here sum to the whole order (1 WETH), so the
+        // request bound (`overspends`) is silent: only the hop's own amountIn can refuse them.
+        {
+          const legs0 = (d) => live.hops[0].legs.map((l, j) => (j === 0 ? [...l.slice(0, 7), l[7] - d, ...l.slice(8)] : l));
+          const hop0At = (hopIn0, under = 0n) => { const r = chained(hopIn, hopIn);
+            return { ...r, hops: [{ ...r.hops[0], amountIn: hopIn0, legs: legs0(under) }, r.hops[1]] }; };
+          const exact0 = (r) => decodeQuote(rqX, encodeFunctionResult({ abi: QUOTER_ABI, functionName: 'previewPlanExact', result: [{ ...r, singleOut: r.totalOut }, r.totalOut] }));
+          const h0Refused = (d) => !d.ok && d.code === 'result_mismatch' && /hop 0 legs spend more than its amountIn/.test(d.message);
+          const feeGap = ONE - feeOf(ONE, up);
+          if (v === '2.x') {
+            // mutant: skip hop 0 in the legs' bound -> both gaps below decode
+            // mutant: bound hop 0's legs by the request's amountIn -> both gaps below decode
+            check('exact 2.x: hop 0 amountIn one fee under its legs (the whole order) -> result_mismatch', h0Refused(exact0(hop0At(feeGap))));
+            check('exact 2.x: hop 0 amountIn 1 wei under its legs -> result_mismatch', h0Refused(exact0(hop0At(ONE - 1n))));
+            const single = (hopIn0) => decodeQuote({ ...req1, version: '2.0.0', fn: 'previewPlanExact' }, encodeFunctionResult({ abi: QUOTER_ABI,
+              functionName: 'previewPlanExact', result: [{ ...live, singleOut: T, hops: [{ ...live.hops[0], amountIn: hopIn0 }] }, T - feeOf(T, up)] }));
+            check('exact 2.x single hop: amountIn 1 wei under its legs -> result_mismatch; at them -> decodes',
+              h0Refused(single(ONE - 1n)) && single(ONE).ok);
+            // mutant: refuse at >= (legs == amountIn) -> the walk's own answer is refused
+            check('exact 2.x: hop 0 legs at its amountIn, and 1 wei under it -> decode',
+              exact0(hop0At(feeGap, ONE - feeGap)).ok && exact0(hop0At(feeGap, ONE - feeGap + 1n)).ok);
+          } else {
+            check('exact 1.x: hop 0 amountIn 1 wei under its legs, within the request -> decodes (no 2.x bound)', exact0(hop0At(ONE - 1n)).ok);
+          }
+        }
+        // mutant: require the legs to equal the hop's amountIn -> the walk's round-down is refused
+        if (v === '2.x') check('exact 2.x: hop 1 legs at its amountIn, and 1 wei under it -> decode',
+          exactAt(hopIn, hopIn).ok && exactAt(hopIn, hopIn - 1n).ok);
+        // mutant: bound the legs by hop 0's output (the preview's chain) -> on 2.x legs over the net input decode
+        if (v === '2.x') check('exact 2.x: hop 1 funded net of the fee, legs summing to the gross output -> result_mismatch', xRefused(exactAt(hopIn, T)));
+      }
       // mutant: walk hop 1 only -> a third hop spending 1 wei over hop 1's output decodes
       const OUT3 = '0x00000000000000000000000000000000000000d1';
       const Y = 987_654_321n;
@@ -534,6 +579,14 @@ try {
     const bb = parseBatchBody({ requests: [{ chain: 'base', in: 'WETH', out: 'USDC', amountIn: '1000000000000000000', exact: true }] });
     const bq = bb.ok ? parseQuoteParams(bb.items[0]) : bb;
     check('input: batch item with exact: true -> exact mode', bq.ok && bq.params.exact === true);
+  }
+  // ── Staking constants are read from the contract, never copied by hand: src/abis/staking.ts
+  //    re-exports the generated ABI and its revision only (5528). ──
+  // mutant: put a hand-written STAKING_PARAMS back -> red
+  {
+    const stk = await load('src/abis/staking.ts');
+    check('abi: src/abis/staking.ts exports the generated ABI, its revision and SECONDS_PER_YEAR only',
+      JSON.stringify(Object.keys(stk).sort()) === '["SECONDS_PER_YEAR","STAKING_ABI","STAKING_ABI_SOURCE_REVISION"]');
   }
   // ── Quote cache key: in=ETH and in=WETH quote the same pair (ETH maps to WETH) but answer
   //    differently (wrapRequired / unwrapAfter / note), so they must never share a cache entry. ──
@@ -1918,6 +1971,21 @@ try {
         spied.status === 200 && calls.length === 1 && calls[0].sources === 'centralized' && !('rpc' in calls[0])
         && spiedBody.measured === 'not measured on-chain' && ok.body.measured === 'not measured on-chain'
         && /findToken\(\{[^}]*rpc: '<your RPC>', sources: 'both' \}/.test(spiedBody.verify?.sdk ?? ''));
+      // BZPX: coming soon. Its ticker is never sent to an index: a third party's token by that
+      // name would come back as a proposal for the project's own ticker (6821).
+      // mutant: drop the BZPX refusal in handleFindToken -> the ticker reaches the indexes
+      // mutant: compare case-sensitively -> 'bzpx' reaches the indexes
+      // mutant: compare without trim -> ' BZPX ' reaches the indexes
+      for (const q of ['BZPX', 'bzpx', ' BZPX ']) {
+        const ixB = indexes();
+        const rb = await handleFindToken(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${encodeURIComponent(q)}`), { findToken: sdkFindToken, fetch: ixB.fn });
+        const bb = await rb.json();
+        check(`find: query=${JSON.stringify(q)} -> 400 bad_query with the coming-soon refusal, no index fetched`,
+          rb.status === 400 && bb.code === 'bad_query' && bb.error === BZPX_COMING_SOON && ixB.seen.length === 0 && stray.length === 0);
+      }
+      // mutant: refuse every query that contains BZPX -> a longer name reaches no index
+      { const ixP = indexes(); const rp = await handleFindToken(new URL('https://blazephoenix.xyz/api/token/find?chain=base&query=BZPXL'), { findToken: sdkFindToken, fetch: ixP.fn });
+        check('find: query=BZPXL is not the ticker -> 200, the indexes are asked', rp.status === 200 && ixP.seen.length > 0); }
       // mutant: cache-control removed or set to a max-age -> red
       check('find: answer is never cached (no-store) and open CORS', ok.res.headers.get('cache-control') === 'no-store'
         && ok.res.headers.get('access-control-allow-origin') === '*');
@@ -1990,6 +2058,10 @@ try {
     const op = OPENAPI.paths['/api/token/find'];
     check('find: OpenAPI has GET only, parameters chain and query, no rpc',
       !!op?.get && !op.post && JSON.stringify(op.get.parameters.map((x) => x.name)) === '["chain","query"]');
+    // mutant: drop the BZPX line from the OpenAPI query parameter or from llms.txt -> red
+    check('find: OpenAPI query parameter and llms.txt say BZPX answers 400 bad_query and is sent to no index',
+      /BZPX \(any case\) answers 400 bad_query, BZPX: coming soon, and is sent to no index/.test(op?.get?.parameters?.find((x) => x.name === 'query')?.description ?? '')
+      && /`query=BZPX` \(any case\) answers `400 bad_query` with "BZPX: coming soon" and is sent to no index/.test(read('llms.txt')));
     // mutant: `measured` left out of the OpenAPI 200 answer -> red
     check('find: OpenAPI 200 answer requires measured and says not measured on-chain',
       op?.get?.responses?.['200']?.content?.['application/json']?.schema?.required?.includes('measured')
