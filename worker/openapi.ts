@@ -105,7 +105,7 @@ const QUOTE_SCHEMA = {
     entry: { type: 'string', enum: ['swapExactIn', 'swapExactInNative'] },
     encodedBy: { type: 'string', enum: ['quoter', 'site'] },
     approval: { type: 'object', description: 'ERC-20 input: approve the Router for tokenIn before sending tx' },
-    txError: { type: 'object', description: 'why no tx was emitted (not_executable, calldata_mismatch, wrap_required, deadline_passed, deadline_too_far (more than 3600 s ahead), min_required — decode is pure and cannot authenticate your node, so a tx needs a userMinOut pinned by the caller; a recipient without one answers min_required)' },
+    txError: { type: 'object', description: 'why no tx was emitted (not_executable, calldata_mismatch, wrap_required, deadline_passed, deadline_too_far (more than 3600 s ahead), min_above_quote (userMinOut above the quoted netOut, where an honest swap reverts), min_required —decode is pure and cannot authenticate your node, so a tx needs a userMinOut pinned by the caller; a recipient without one answers min_required)' },
     exact: {
       type: 'object',
       description: 'mode exact only: what the pool dry-run measures (`tested`) and what it does not (`notTested`)',
