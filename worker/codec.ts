@@ -491,6 +491,8 @@ export function exactMismatches(route: Route, exactOut: bigint, req: PreparedReq
     if (hop.amountIn !== prev && !(onInput && hop.amountIn === prev - protocolFeeOn(prev))) {
       out.push(`hop ${i} input is not hop ${i - 1} output${onInput ? ' (nor that output net of the fee)' : ''}`);
     }
+    // The exact walk splits the hop's input over its legs pro rata, rounding down (`_walk`).
+    if (hop.legs.reduce((n, l) => n + l.amountIn, 0n) > hop.amountIn) out.push(`hop ${i} legs spend more than its amountIn`);
   });
   if (route.singleOut !== route.totalOut) out.push('singleOut is not totalOut');
   const v2 = isV2(req.version);
