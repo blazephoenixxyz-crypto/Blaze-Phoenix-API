@@ -446,7 +446,7 @@ export const OPENAPI = {
           + 'ranked by liquidity or labelled, and nothing here picks a token. `verify` says how to read each candidate on YOUR node. Never cached',
         parameters: [
           { name: 'chain', in: 'query', required: true, schema: { type: 'string' }, description: 'chain id or name (base, eth, optimism, arbitrum, robinhood)' },
-          { name: 'query', in: 'query', required: true, schema: { type: 'string' }, description: 'a name or ticker, e.g. PEPE' },
+          { name: 'query', in: 'query', required: true, schema: { type: 'string' }, description: 'a name or ticker, e.g. PEPE. BZPX (any case) answers 400 bad_query, BZPX: coming soon, and is sent to no index' },
         ],
         responses: {
           '200': {

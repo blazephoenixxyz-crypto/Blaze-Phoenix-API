@@ -485,17 +485,18 @@ export function exactMismatches(route: Route, exactOut: bigint, req: PreparedReq
   if (!routeIsConsistent(route, req.tokenIn, req.tokenOut)) out.push('route does not connect tokenIn → tokenOut');
   if (overspends(route, BigInt(req.amountIn))) out.push('route spends more than the requested amountIn');
   out.push(...routeSumMismatches(route));
+  const v2 = isV2(req.version);
   h.forEach((hop, i) => {
+    // The exact-mode leg-sum bound is enforced for 2.x answers, at every hop: the 2.x walk
+    // (`_exact`) splits each hop's input over its legs by the legs' own sum, rounding down.
+    if (v2 && hop.legs.reduce((n, l) => n + l.amountIn, 0n) > hop.amountIn) out.push(`hop ${i} legs spend more than its amountIn`);
     if (i === 0) return;
     const prev = h[i - 1].expectedOut;
     if (hop.amountIn !== prev && !(onInput && hop.amountIn === prev - protocolFeeOn(prev))) {
       out.push(`hop ${i} input is not hop ${i - 1} output${onInput ? ' (nor that output net of the fee)' : ''}`);
     }
-    // The exact walk splits the hop's input over its legs pro rata, rounding down (`_walk`).
-    if (hop.legs.reduce((n, l) => n + l.amountIn, 0n) > hop.amountIn) out.push(`hop ${i} legs spend more than its amountIn`);
   });
   if (route.singleOut !== route.totalOut) out.push('singleOut is not totalOut');
-  const v2 = isV2(req.version);
   const want = onInput ? route.totalOut : v2 ? route.totalOut - protocolFeeOn(route.totalOut) : route.totalOut;
   // 2.x: exactOut is a FLOOR within one fee of the bound. The Quoter's funding pass re-prices the route
   // on the venues as the Router funds it (the fee comes off the input where the Router takes it there,
