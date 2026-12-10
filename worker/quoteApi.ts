@@ -34,6 +34,7 @@ import {
   toEventSelector,
   getAddress,
 } from 'viem';
+import { tokenText } from '@blazephoenix/sdk/find';
 import { QUOTER_ABI, ROUTER_ABI, CORE_ABI, HUB_ABI, SOLVER_ABI, BLAZE_ERRORS_ABI, ABI_SOURCE_REVISION } from '../src/abis/blaze';
 import { CHAINS, CHAIN_ORDER, isDexLive, type SupportedChainId } from '../src/config/chains';
 import { BLOCK_TIME_SEC } from '../src/config/blockTime';
@@ -131,6 +132,11 @@ const RESERVED_TICKERS: ReadonlySet<string> = new Set(['BZPX', 'USDC', 'USDG']);
 
 /** BZPX is not resolved by ticker anywhere until its address is published. */
 export const BZPX_COMING_SOON = 'BZPX: coming soon — the token address is not published yet; pass a token address';
+/** The one judge of the BZPX ticker for GET /api/token/find and the MCP find_token: any case, read as the SDK's
+ *  findToken sends it to the indexes (tokenText: hidden and control characters removed or spaced, spaces trimmed). */
+export function isBzpxTicker(query: string): boolean {
+  return tokenText(query).toUpperCase() === 'BZPX';
+}
 
 /** Why a token param did not resolve. USDC and USDG name two different tokens and each
  *  chain carries one of them, so the other one is answered with the symbol to use. */
@@ -1220,19 +1226,38 @@ const ABIS: Record<string, readonly unknown[]> = {
 // a known older version gets the same ABI with a note saying so, an unknown one is refused.
 const ABI_GENERATION = '2.0.0';
 const ABI_OLDER_NOTE = 'This is the 2.0.0 ABI: there is no separate 1.x generation here. The 1.x functions keep their signatures, but entries 2.0.0 added revert on a 1.x deployment. Check a selector against the deployed bytecode before you call it.';
+/** The one producer of the ABI version answer, shared by GET /api/abi and the MCP get_abi: `asked` is the
+ *  caller's `version` (absent = undefined). A known version is answered (generation, live list, and a note when
+ *  it is not the generation served); an unknown or non-string one is refused as bad_version. */
+export type AbiVersionInfo = {
+  generation: string;
+  live: string[];
+  requestedVersion?: string;
+  versionNote?: string;
+};
+export function abiVersionInfo(asked: unknown):
+  | { ok: true; info: AbiVersionInfo }
+  | { ok: false; code: 'bad_version'; error: string } {
+  const known = DEPLOYMENTS.versions.map((v) => v.version);
+  const requested = typeof asked === 'string' ? asked.trim() : asked;
+  if (requested !== undefined && (typeof requested !== 'string' || !known.includes(requested))) {
+    return { ok: false, code: 'bad_version', error: `version must be one of: ${known.join(', ')}` };
+  }
+  return {
+    ok: true,
+    info: {
+      generation: ABI_GENERATION,
+      live: DEPLOYMENTS.versions.filter((v) => v.status === 'live').map((v) => v.version),
+      ...(requested !== undefined ? { requestedVersion: requested } : {}),
+      ...(requested !== undefined && requested !== ABI_GENERATION ? { versionNote: ABI_OLDER_NOTE } : {}),
+    },
+  };
+}
 export function handleAbi(url: URL): Response {
   const c = (url.searchParams.get('contract') ?? '').trim().toLowerCase();
-  const asked = url.searchParams.get('version')?.trim();
-  const known = DEPLOYMENTS.versions.map((v) => v.version);
-  if (asked !== undefined && !known.includes(asked)) {
-    return json(400, { ok: false, code: 'bad_version', error: `version must be one of: ${known.join(', ')}` });
-  }
-  const versionInfo = {
-    generation: ABI_GENERATION,
-    live: DEPLOYMENTS.versions.filter((v) => v.status === 'live').map((v) => v.version),
-    ...(asked !== undefined ? { requestedVersion: asked } : {}),
-    ...(asked !== undefined && asked !== ABI_GENERATION ? { versionNote: ABI_OLDER_NOTE } : {}),
-  };
+  const vi = abiVersionInfo(url.searchParams.get('version') ?? undefined);
+  if (!vi.ok) return json(400, { ok: false, code: vi.code, error: vi.error });
+  const versionInfo = vi.info;
   if (!c) {
     return json(200, {
       ok: true, revision: ABI_SOURCE_REVISION, ...versionInfo, contracts: Object.keys(ABIS),

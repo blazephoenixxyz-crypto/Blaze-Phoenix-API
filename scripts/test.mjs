@@ -2045,6 +2045,105 @@ try {
       // mutant: query guard dropped (the SDK answers bad_request) -> red
       const noQuery = await run('chain=base&query=%20');
       check('find: blank query -> 400 bad_query, nothing fetched', noQuery.res.status === 400 && noQuery.body.code === 'bad_query' && noQuery.seen.length === 0);
+
+      // ── Hosted MCP: find_token and get_abi as served at POST https://blazephoenix.xyz/mcp (7050, 7039).
+      const { handleMcp: mcpH, MCP_TOOLS: tools } = await load('worker/mcp.ts');
+      const mcpCall = async (name, args, find) => {
+        const r = await mcpH(new Request('https://x/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args } }) }), find);
+        return (await r.json()).result;
+      };
+      // mutant: drop find_token from MCP_TOOLS -> red
+      check('mcp: tools/list names the six tools the hosted endpoint serves, find_token included',
+        JSON.stringify(tools.map((t) => t.name)) === JSON.stringify(['prepare_quote', 'decode_quote', 'decode_usd_value', 'get_deployments', 'get_abi', 'find_token']));
+      // mutant: drop the BZPX refusal in findTokenProposals -> the ticker reaches the indexes
+      for (const q of ['BZPX', 'bzpx', ' BZPX ']) {
+        const ixM = indexes();
+        const rm = await mcpCall('find_token', { chain: 'base', query: q, sources: 'centralized' }, { findToken: sdkFindToken, fetch: ixM.fn });
+        check(`mcp find_token: query=${JSON.stringify(q)} -> bad_query with the coming-soon refusal, no index fetched`,
+          rm?.isError === true && rm.structuredContent.code === 'bad_query' && rm.structuredContent.error === BZPX_COMING_SOON && ixM.seen.length === 0 && stray.length === 0);
+      }
+      // mutant: default sources to 'centralized' -> the indexes are asked without an opt-in
+      { const ixD = indexes(); const rd = await mcpCall('find_token', { chain: 'base', query: 'PEPE' }, { findToken: sdkFindToken, fetch: ixD.fn });
+        check('mcp find_token: no sources -> onchain_discovery_unavailable, no index fetched',
+          rd?.isError === true && rd.structuredContent.code === 'onchain_discovery_unavailable' && ixD.seen.length === 0 && stray.length === 0); }
+      // mutant: drop the rpc refusal -> red
+      { const ixR = indexes(); const rr = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'centralized', rpc: 'https://evil.example' }, { findToken: sdkFindToken, fetch: ixR.fn });
+        check('mcp find_token: an rpc argument -> rpc_not_accepted, nothing fetched',
+          rr?.isError === true && rr.structuredContent.code === 'rpc_not_accepted' && ixR.seen.length === 0 && stray.length === 0); }
+      // mutant: accept any sources value -> red
+      { const rs = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'both' }, { findToken: sdkFindToken, fetch: indexes().fn });
+        check('mcp find_token: sources outside onchain|centralized -> bad_sources', rs?.structuredContent?.code === 'bad_sources'); }
+      // mutant: drop `onchain` or label the answer measured -> red
+      { const ixC = indexes(); const rc = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'centralized' }, { findToken: sdkFindToken, fetch: ixC.fn });
+        const b = rc?.structuredContent ?? {};
+        check('mcp find_token: sources centralized -> unverified proposals A and B, onchain NOT_MEASURED, verify, no stray fetch',
+          rc?.isError === false && b.status === 'unverified proposals' && b.onchain?.status === 'NOT_MEASURED' && !!b.verify
+          && JSON.stringify(b.candidates.map((x) => x.address.toLowerCase()).sort()) === JSON.stringify([A, B].sort()) && ixC.seen.length > 0 && stray.length === 0); }
+      // One judge for the ticker: GET /api/token/find and find_token both call isBzpxTicker.
+      // mutant: inline a second comparison in either file -> red
+      check('find: REST and MCP refuse BZPX through the one exported isBzpxTicker',
+        /export function isBzpxTicker/.test(read('worker/quoteApi.ts')) && /isBzpxTicker\(query\)/.test(read('worker/findToken.ts'))
+        && /isBzpxTicker\(query\)/.test(read('worker/mcpFind.ts')) && !/toUpperCase\(\) === 'BZPX'/.test(read('worker/findToken.ts') + read('worker/mcpFind.ts')));
+      // The judge reads the query as the SDK sends it (tokenText): hidden or control characters around
+      // or inside BZPX are removed or spaced before the index lookup, so they are removed here first.
+      // mutant: isBzpxTicker back to query.trim() -> each of these reaches the indexes as BZPX -> red
+      for (const q of ['BZPX\u0000', '​BZPX', 'BZPX­', 'BZ\u{E0042}PX']) {
+        const ixH = indexes();
+        const rh = await mcpCall('find_token', { chain: 'base', query: q, sources: 'centralized' }, { findToken: sdkFindToken, fetch: ixH.fn });
+        const ixR = indexes();
+        const rr = await handleFindToken(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${encodeURIComponent(q)}`), { findToken: sdkFindToken, fetch: ixR.fn });
+        const br = await rr.json();
+        check(`find: query=${JSON.stringify(q)} (BZPX once the SDK strips it) -> bad_query on MCP and REST, no index fetched`,
+          rh?.isError === true && rh.structuredContent.code === 'bad_query' && rh.structuredContent.error === BZPX_COMING_SOON && ixH.seen.length === 0
+          && rr.status === 400 && br.code === 'bad_query' && br.error === BZPX_COMING_SOON && ixR.seen.length === 0 && stray.length === 0);
+      }
+      // mutant: strip every control character instead of spacing it -> 'BZ PX' is refused and never searched -> red
+      { const ixS = indexes(); const rs = await mcpCall('find_token', { chain: 'base', query: 'BZ\u0000PX', sources: 'centralized' }, { findToken: sdkFindToken, fetch: ixS.fn });
+        check('mcp find_token: query "BZ\\u0000PX" is "BZ PX" to the SDK, not the ticker -> the indexes are asked',
+          rs?.isError === false && ixS.seen.length > 0); }
+      // mutant: `args.sources ?? 'onchain'` (an explicit null defaults to onchain) -> onchain_discovery_unavailable -> red
+      { const ixN = indexes(); const rn = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: null }, { findToken: sdkFindToken, fetch: ixN.fn });
+        check('mcp find_token: sources null -> bad_sources, no index fetched',
+          rn?.isError === true && rn.structuredContent.code === 'bad_sources' && ixN.seen.length === 0 && stray.length === 0); }
+      // A centralized proposal is verified only if the user's findToken asks the indexes too: its default,
+      // sources 'onchain', discovers on chain only and never sees an index-only address.
+      // mutant: drop `sources: 'both'` from VERIFY.sdk, or give find_token its own verify text -> red
+      { const rv = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'centralized' }, { findToken: sdkFindToken, fetch: indexes().fn });
+        const rf = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'onchain' }, { findToken: sdkFindToken, fetch: indexes().fn });
+        check("mcp find_token: verify asks findToken for sources 'both', the same verify as GET /api/token/find, on answers and refusals",
+          /findToken\(\{[^}]*rpc: '<your RPC>', sources: 'both' \}/.test(rv?.structuredContent?.verify?.sdk ?? '')
+          && JSON.stringify(rv?.structuredContent?.verify) === JSON.stringify(spiedBody.verify)
+          && JSON.stringify(rf?.structuredContent?.verify) === JSON.stringify(spiedBody.verify)); }
+
+      // get_abi answers the generation it serves and the live versions, and answers `version` (7039).
+      const { handleAbi: abiH } = await load('worker/quoteApi.ts');
+      const liveVersions = DEPLOYMENTS.versions.filter((v) => v.status === 'live').map((v) => v.version);
+      // mutant: drop the version info from get_abi -> red
+      { const g = (await mcpCall('get_abi', { contract: 'quoter' })).structuredContent;
+        check('mcp get_abi: names the generation 2.0.0 and the live versions, no requestedVersion when none asked',
+          g.ok === true && g.generation === '2.0.0' && JSON.stringify(g.live) === JSON.stringify(liveVersions) && liveVersions.length > 0
+          && !('requestedVersion' in g) && !('versionNote' in g)); }
+      // mutant: versionNote on every requested version, or on none -> red
+      { const g1 = (await mcpCall('get_abi', { contract: 'quoter', version: '1.0.0' })).structuredContent;
+        const g2 = (await mcpCall('get_abi', { contract: 'quoter', version: '2.0.0' })).structuredContent;
+        check('mcp get_abi: version 1.0.0 gets requestedVersion and the older-generation note; 2.0.0 gets no note',
+          g1.ok === true && g1.requestedVersion === '1.0.0' && typeof g1.versionNote === 'string' && g1.versionNote.length > 0
+          && g2.ok === true && g2.requestedVersion === '2.0.0' && !('versionNote' in g2)); }
+      // mutant: ignore an unknown version -> red
+      { const gb = await mcpCall('get_abi', { contract: 'quoter', version: '9.9.9' });
+        check('mcp get_abi: an unknown version -> bad_version, never ignored', gb.isError === true && gb.structuredContent.code === 'bad_version'); }
+      // mutant: a second producer for the version answer in mcp.ts -> red (same body as GET /api/abi)
+      { const strip = ({ abi, ...rest }) => rest;
+        const viaMcp = strip((await mcpCall('get_abi', { contract: 'quoter', version: '1.0.0' })).structuredContent);
+        const viaRest = strip(await abiH(new URL('https://blazephoenix.xyz/api/abi?contract=quoter&version=1.0.0')).json());
+        check('get_abi: MCP and GET /api/abi give the same answer, from the one abiVersionInfo',
+          JSON.stringify(viaMcp) === JSON.stringify(viaRest) && /abiVersionInfo\(/.test(read('worker/mcp.ts')) && /export function abiVersionInfo/.test(read('worker/quoteApi.ts'))); }
+      // mutant: drop find_token (or any tool) from the llms.txt list -> red
+      { const line = read('llms.txt').split('\n').find((l) => l.startsWith('Remote MCP tools:')) ?? '';
+        const named = [...line.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]).filter((n) => tools.some((t) => t.name === n));
+        check('docs: llms.txt "Remote MCP tools" names every tool of MCP_TOOLS, in order',
+          JSON.stringify([...new Set(named)]) === JSON.stringify(tools.map((t) => t.name))); }
     } finally {
       globalThis.fetch = realFetch;
     }
