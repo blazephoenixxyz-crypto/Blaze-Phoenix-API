@@ -117,22 +117,20 @@ npm test
 
 ## What differs from the deployed source
 
-Measured on 9 December 2026 (19:37 UTC): the `tools/list` answer of the hosted MCP
+Measured on 10 December 2026 (10:42 UTC): the `tools/list` answer of the hosted MCP
 (`POST https://blazephoenix.xyz/mcp`) compared with `MCP_TOOLS` in `worker/mcp.ts`.
-This compares the MCP tool list only. The measured differences:
+This compares the MCP tool list only. Both list the same 6 tools. The measured differences:
 
-1. **Tool count.** The hosted MCP lists 6 tools and `worker/mcp.ts` lists 5.
-   `find_token` is served by the hosted MCP only.
-2. **`prepare_quote`.** The tool description differs: in preview mode the hosted one
+1. **`prepare_quote`.** The tool description differs: in preview mode the hosted one
    also returns `crossCheck`, a second eth_call whose result goes to `decode_quote` as
    `exactResult`.
    `crossCheck` is in the hosted output schema only. The descriptions of `in`, `out`,
    `recipient`, `slippageBps`, `userMinOut` and `exact` differ. Only this tree's `in`
    and `out` say "BZPX: coming soon, pass a token address".
-3. **`decode_quote`.** The tool description differs. The input `exactResult` and the
+2. **`decode_quote`.** The tool description differs. The input `exactResult` and the
    output `amountOutBasis` are in the hosted schemas only.
-4. **The other three tools.** `decode_usd_value`, `get_deployments` and `get_abi` are
-   identical: name, description and schemas.
+3. **The other four tools.** `decode_usd_value`, `get_deployments`, `get_abi` and
+   `find_token` are identical: name, description and schemas.
 
 Provider keys are blank in this tree (`ALCHEMY_KEYS` and `DRPC_KEY` in
 `src/config/chains.ts`).

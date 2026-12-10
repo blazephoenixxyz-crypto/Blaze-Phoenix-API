@@ -14,9 +14,10 @@
 //  calldata. Same contract as the REST API (worker/codec.ts); never throws.
 // =============================================================================
 
-import { CORS_HEADERS, prepareFromParams, readJsonBody } from './quoteApi';
+import { CORS_HEADERS, abiVersionInfo, prepareFromParams, readJsonBody } from './quoteApi';
 import { decodeQuote, registryDocument } from './codec';
 import { attachUsdOut, decodeUsd } from './usd';
+import { findTokenProposals, QUERY_MAX, type FindDeps } from './mcpFind';
 import { QUOTER_ABI, ROUTER_ABI, SOLVER_ABI, HUB_ABI, CORE_ABI, BLAZE_ERRORS_ABI, ABI_SOURCE_REVISION } from '../src/abis/blaze';
 
 /** Protocol revisions this server speaks, newest first. initialize echoes the
@@ -163,8 +164,8 @@ export const MCP_TOOLS = [
     description:
       'The JSON ABI of one BlazePhoenix contract, generated from the Solidity sources, with the source revision it was built '
       + 'from. Use it to encode your own calls to the addresses get_deployments returns, or pass `errors` to decode a revert '
-      + 'reason from a failed swap or quote. Returns { contract, revision, abi }; an unknown name returns ok:false with the '
-      + 'accepted list. Pure lookup, no RPC.',
+      + 'reason from a failed swap or quote. Returns { contract, revision, generation, live, abi } (plus requestedVersion and '
+      + 'versionNote when `version` is given); an unknown name or version returns ok:false with the accepted list. Pure lookup, no RPC.',
     inputSchema: {
       type: 'object',
       required: ['contract'],
@@ -174,10 +175,41 @@ export const MCP_TOOLS = [
           enum: ['quoter', 'router', 'solver', 'hub', 'core', 'errors'],
           description: 'quoter (quotes and previews) | router (swap entry point) | solver | hub | core | errors (the protocol custom-error set, for decoding reverts)',
         },
+        version: {
+          type: 'string',
+          description: 'Optional protocol version (see get_deployments). Answered, never ignored: a known version returns the generation served and a note when it differs; an unknown one returns ok:false bad_version',
+        },
       },
     },
-    outputSchema: outSchema({ contract: S, revision: S, abi: { type: 'array' }, ...ERR }),
+    outputSchema: outSchema({ contract: S, revision: S, generation: S, live: { type: 'array' }, requestedVersion: S, versionNote: S, abi: { type: 'array' }, ...ERR }),
     annotations: { title: 'Contract ABI', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'find_token',
+    title: 'Find a token by name or ticker (unverified proposals)',
+    description:
+      'UNVERIFIED proposals for a name or ticker on one chain. `sources` picks where candidates come from: "onchain" (the '
+      + 'default; this endpoint performs no RPC, so it answers onchain_discovery_unavailable with the SDK call to run on your RPC) or "centralized", an explicit opt-in to two '
+      + 'third-party, centralized indexes (CoinGecko, Dexscreener search) that returns the addresses they propose and which '
+      + 'index proposed each. No RPC and no chain read here: nothing about a candidate is checked, '
+      + 'the proposals are not ranked by liquidity, none is labelled and none is chosen. An index that fails is named in '
+      + 'failedSources. N tokens use a ticker, impostors copy tickers, and liquidity is not safety: the answer carries '
+      + '`verify`, how to read each candidate on your own node before using it.',
+    inputSchema: {
+      type: 'object',
+      required: ['chain', 'query'],
+      additionalProperties: false,
+      properties: {
+        chain: { type: ['string', 'integer'], description: 'base | eth | optimism | arbitrum | robinhood, or a numeric chain id' },
+        query: { type: 'string', minLength: 1, maxLength: QUERY_MAX, description: 'a name or ticker, for example PEPE' },
+        sources: { type: 'string', enum: ['onchain', 'centralized'], default: 'onchain', description: 'onchain (default; runs on your RPC through findToken of @blazephoenix/sdk/find, not here) | centralized (CoinGecko and Dexscreener search, third-party indexes)' },
+      },
+    },
+    outputSchema: outSchema({
+      status: S, candidateSource: S, onchain: O, query: S, chainId: I, candidates: { type: 'array' }, omitted: I, sources: { type: 'array' },
+      failedSources: { type: 'array' }, verify: O, warnings: { type: 'array' }, ...ERR,
+    }),
+    annotations: { title: 'Find a token by name or ticker (unverified proposals)', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   },
 ] as const;
 
@@ -197,8 +229,8 @@ const ABIS: Record<string, readonly unknown[]> = {
   quoter: QUOTER_ABI, router: ROUTER_ABI, solver: SOLVER_ABI, hub: HUB_ABI, core: CORE_ABI, errors: BLAZE_ERRORS_ABI,
 };
 
-/** Every tool is pure: no fetch, no RPC. isError mirrors the payload's ok flag;
- *  body is the same object as text, for structuredContent. */
+/** Every tool here is pure: no fetch, no RPC (find_token, the one tool that reaches the two indexes, is
+ *  answered in handleMcp). isError mirrors the payload's ok flag; body is the same object as text, for structuredContent. */
 export function callTool(name: string, args: Json): { text: string; isError: boolean; body: Json } {
   const out = (body: Json) => ({ text: JSON.stringify(body), isError: body.ok === false, body });
   if (name === 'prepare_quote') {
@@ -235,12 +267,16 @@ export function callTool(name: string, args: Json): { text: string; isError: boo
   if (name === 'get_abi') {
     const c = String(args.contract ?? '').toLowerCase();
     const abi = Object.prototype.hasOwnProperty.call(ABIS, c) ? ABIS[c] : undefined; // own keys only
-    return out(abi ? { ok: true, contract: c, revision: ABI_SOURCE_REVISION, abi } : { ok: false, code: 'bad_contract', error: `contract must be one of: ${Object.keys(ABIS).join(', ')}` });
+    // `version` is answered like GET /api/abi does (the same producer): never silently ignored.
+    const vi = abiVersionInfo(args.version ?? undefined);
+    if (!vi.ok) return out({ ok: false, code: vi.code, error: vi.error });
+    return out(abi ? { ok: true, contract: c, revision: ABI_SOURCE_REVISION, ...vi.info, abi } : { ok: false, code: 'bad_contract', error: `contract must be one of: ${Object.keys(ABIS).join(', ')}` });
   }
   return out({ ok: false, code: 'unknown_tool', error: `unknown tool: ${name}. Quoting on your own RPC lives in the local server — ${LOCAL_SERVER}` });
 }
 
-export async function handleMcp(request: Request): Promise<Response> {
+/** find_token reaches the two indexes (no RPC); every other tool is callTool, pure. `find` is injected in tests. */
+export async function handleMcp(request: Request, find?: FindDeps): Promise<Response> {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
   // Stateless server: no SSE stream to offer on GET (the spec allows 405 here).
   if (request.method !== 'POST') {
@@ -289,7 +325,9 @@ export async function handleMcp(request: Request): Promise<Response> {
     if (method === 'tools/call') {
       const name = (params?.name as string) ?? '';
       const args = (params?.arguments as Json) ?? {};
-      const { text, isError, body } = callTool(name, args);
+      const { text, isError, body } = name === 'find_token'
+        ? await findTokenProposals(args, find).then((b) => ({ text: JSON.stringify(b), isError: b.ok === false, body: b }))
+        : callTool(name, args);
       return rpcResult(id, { content: [{ type: 'text', text }], structuredContent: body, isError });
     }
     return rpcError(id, -32601, `method not found: ${method}`);

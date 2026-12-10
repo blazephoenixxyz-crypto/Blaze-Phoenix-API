@@ -22,7 +22,7 @@ import { BlazeError } from '@blazephoenix/sdk';
 import { findToken as sdkFindToken, WARNINGS, type FindReader } from '@blazephoenix/sdk/find';
 import { resolveChainParam } from '../src/lib/chainAlias';
 import { CHAIN_ORDER, isDexLive } from '../src/config/chains';
-import { BZPX_COMING_SOON, CORS_HEADERS } from './quoteApi';
+import { BZPX_COMING_SOON, CORS_HEADERS, isBzpxTicker } from './quoteApi';
 
 export interface FindDeps {
   findToken: typeof sdkFindToken;
@@ -70,7 +70,7 @@ export async function handleFindToken(url: URL, deps: FindDeps = { findToken: sd
   if (query.length > MAX_FIND_QUERY) return fail(400, 'bad_query', `query: at most ${MAX_FIND_QUERY} characters`);
   // BZPX is not resolved by ticker anywhere until its address is published: the ticker is never
   // sent to an index, whose proposals for it could only be someone else's token.
-  if (query.trim().toUpperCase() === 'BZPX') return fail(400, 'bad_query', BZPX_COMING_SOON);
+  if (isBzpxTicker(query)) return fail(400, 'bad_query', BZPX_COMING_SOON);
 
   try {
     const r = await deps.findToken({ query, chainId, sources: 'centralized', reader: NO_READ, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
