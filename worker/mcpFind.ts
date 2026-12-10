@@ -8,7 +8,16 @@
 //  the SDK's own index lookups. Proposals are not ranked by liquidity and none
 //  is labelled; the answer carries `verify`, how to read each candidate on the
 //  user's own node (findToken from @blazephoenix/sdk/find, or the find_token
-//  tool of the local MCP server). Same shape as GET /api/token/find of the API.
+//  tool of the local MCP server).
+//
+//  Shared with GET /api/token/find (worker/findToken.ts): the same SDK index
+//  lookups, the same rpc, chain, query and BZPX refusals, and the same STATUS,
+//  VERIFY and NO_READ, imported from there. Not the same shape: here the index
+//  lookups are an explicit opt-in (sources "centralized"; the default,
+//  "onchain", is refused with the way to run it on your RPC), the answer
+//  carries `onchain` (NOT_MEASURED) instead of `measured`, it lists no
+//  omittedAddresses or omittedNotMeasured, a refusal carries `verify` instead
+//  of `help`, and there is no HTTP status: a refusal is an MCP tool error.
 //
 //  The index lookups are the SDK's, unchanged: findToken runs with sources
 //  'centralized' and a reader that refuses every chain read, so only its
@@ -16,10 +25,11 @@
 // =============================================================================
 
 import { BlazeError } from '@blazephoenix/sdk';
-import { findToken as sdkFindToken, WARNINGS, type FindReader } from '@blazephoenix/sdk/find';
+import { findToken as sdkFindToken, WARNINGS } from '@blazephoenix/sdk/find';
 import { resolveChainParam } from '../src/lib/chainAlias';
 import { CHAIN_ORDER, isDexLive } from '../src/config/chains';
 import { BZPX_COMING_SOON, isBzpxTicker } from './quoteApi';
+import { NO_READ, STATUS, VERIFY } from './findToken';
 
 export interface FindDeps {
   findToken: typeof sdkFindToken;
@@ -27,7 +37,6 @@ export interface FindDeps {
   fetch?: typeof fetch;
 }
 
-export const STATUS = 'unverified proposals';
 /** Where candidates come from. On-chain discovery is the default; it needs an RPC, which this endpoint never
  *  calls, so the `sources === 'onchain'` branch below points to the SDK on the user's RPC. The third-party
  *  indexes are an explicit opt-in. */
@@ -48,16 +57,6 @@ export const ONCHAIN = {
 /** The ticker count when nothing was read: absent is not zero, so no number of tokens is claimed. */
 export const DYOR_NONE_PROPOSED = "How many tokens use this ticker is NOT_MEASURED: the indexes proposed no candidate and no symbol was read here; impostors copy tickers; do your own research.";
 
-export const VERIFY = {
-  note: 'Nothing here was read on chain: an index can propose any address. Read each candidate on YOUR RPC before using it.',
-  sdk: "findToken({ query, chainId, rpc: '<your RPC>' }) from @blazephoenix/sdk/find: code, symbol, name, decimals, look-alike check, depth measured by the Quoter, venue balances",
-  mcp: 'the find_token tool of the local MCP server (npx -y @blazephoenix/mcp, reading your node from BLAZEPHOENIX_RPC_URL or BLAZEPHOENIX_RPC_<CHAIN>)',
-} as const;
-
-/** Refuses every chain read: the proposals are returned as proposed, never read here. */
-const refuse = async (): Promise<never> => { throw new Error('not read here: verify on your RPC'); };
-export const NO_READ: FindReader = { hasCode: refuse, erc20: refuse, balanceOf: refuse, usdValue: refuse };
-
 type Json = Record<string, unknown>;
 const fail = (code: string, error: string): Json => ({ ok: false, code, error, verify: VERIFY });
 
@@ -74,7 +73,8 @@ export async function findTokenProposals(args: Json, deps: FindDeps = { findToke
   if (query.length > QUERY_MAX) return fail('bad_query', `query: at most ${QUERY_MAX} characters`);
   // Same judge as GET /api/token/find: BZPX is never sent to an index, whatever the sources.
   if (isBzpxTicker(query)) return fail('bad_query', BZPX_COMING_SOON);
-  const sources = args.sources ?? 'onchain';
+  // Only an absent `sources` defaults: an explicit null or any other value is judged by SOURCES below.
+  const sources = Object.prototype.hasOwnProperty.call(args, 'sources') ? args.sources : 'onchain';
   if (!(SOURCES as readonly unknown[]).includes(sources)) return fail('bad_sources', `sources: one of ${SOURCES.join(', ')}`);
   if (sources === 'onchain') return fail('onchain_discovery_unavailable', ONCHAIN_PENDING);
 

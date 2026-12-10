@@ -34,6 +34,7 @@ import {
   toEventSelector,
   getAddress,
 } from 'viem';
+import { tokenText } from '@blazephoenix/sdk/find';
 import { QUOTER_ABI, ROUTER_ABI, CORE_ABI, HUB_ABI, SOLVER_ABI, BLAZE_ERRORS_ABI, ABI_SOURCE_REVISION } from '../src/abis/blaze';
 import { CHAINS, CHAIN_ORDER, isDexLive, type SupportedChainId } from '../src/config/chains';
 import { BLOCK_TIME_SEC } from '../src/config/blockTime';
@@ -131,9 +132,10 @@ const RESERVED_TICKERS: ReadonlySet<string> = new Set(['BZPX', 'USDC', 'USDG']);
 
 /** BZPX is not resolved by ticker anywhere until its address is published. */
 export const BZPX_COMING_SOON = 'BZPX: coming soon — the token address is not published yet; pass a token address';
-/** The one judge of the BZPX ticker for GET /api/token/find and the MCP find_token: any case, surrounding spaces ignored. */
+/** The one judge of the BZPX ticker for GET /api/token/find and the MCP find_token: any case, read as the SDK's
+ *  findToken sends it to the indexes (tokenText: hidden and control characters removed or spaced, spaces trimmed). */
 export function isBzpxTicker(query: string): boolean {
-  return query.trim().toUpperCase() === 'BZPX';
+  return tokenText(query).toUpperCase() === 'BZPX';
 }
 
 /** Why a token param did not resolve. USDC and USDG name two different tokens and each

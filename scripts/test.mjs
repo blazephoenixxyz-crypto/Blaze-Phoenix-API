@@ -2085,6 +2085,36 @@ try {
       check('find: REST and MCP refuse BZPX through the one exported isBzpxTicker',
         /export function isBzpxTicker/.test(read('worker/quoteApi.ts')) && /isBzpxTicker\(query\)/.test(read('worker/findToken.ts'))
         && /isBzpxTicker\(query\)/.test(read('worker/mcpFind.ts')) && !/toUpperCase\(\) === 'BZPX'/.test(read('worker/findToken.ts') + read('worker/mcpFind.ts')));
+      // The judge reads the query as the SDK sends it (tokenText): hidden or control characters around
+      // or inside BZPX are removed or spaced before the index lookup, so they are removed here first.
+      // mutant: isBzpxTicker back to query.trim() -> each of these reaches the indexes as BZPX -> red
+      for (const q of ['BZPX\u0000', '​BZPX', 'BZPX­', 'BZ\u{E0042}PX']) {
+        const ixH = indexes();
+        const rh = await mcpCall('find_token', { chain: 'base', query: q, sources: 'centralized' }, { findToken: sdkFindToken, fetch: ixH.fn });
+        const ixR = indexes();
+        const rr = await handleFindToken(new URL(`https://blazephoenix.xyz/api/token/find?chain=base&query=${encodeURIComponent(q)}`), { findToken: sdkFindToken, fetch: ixR.fn });
+        const br = await rr.json();
+        check(`find: query=${JSON.stringify(q)} (BZPX once the SDK strips it) -> bad_query on MCP and REST, no index fetched`,
+          rh?.isError === true && rh.structuredContent.code === 'bad_query' && rh.structuredContent.error === BZPX_COMING_SOON && ixH.seen.length === 0
+          && rr.status === 400 && br.code === 'bad_query' && br.error === BZPX_COMING_SOON && ixR.seen.length === 0 && stray.length === 0);
+      }
+      // mutant: strip every control character instead of spacing it -> 'BZ PX' is refused and never searched -> red
+      { const ixS = indexes(); const rs = await mcpCall('find_token', { chain: 'base', query: 'BZ\u0000PX', sources: 'centralized' }, { findToken: sdkFindToken, fetch: ixS.fn });
+        check('mcp find_token: query "BZ\\u0000PX" is "BZ PX" to the SDK, not the ticker -> the indexes are asked',
+          rs?.isError === false && ixS.seen.length > 0); }
+      // mutant: `args.sources ?? 'onchain'` (an explicit null defaults to onchain) -> onchain_discovery_unavailable -> red
+      { const ixN = indexes(); const rn = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: null }, { findToken: sdkFindToken, fetch: ixN.fn });
+        check('mcp find_token: sources null -> bad_sources, no index fetched',
+          rn?.isError === true && rn.structuredContent.code === 'bad_sources' && ixN.seen.length === 0 && stray.length === 0); }
+      // A centralized proposal is verified only if the user's findToken asks the indexes too: its default,
+      // sources 'onchain', discovers on chain only and never sees an index-only address.
+      // mutant: drop `sources: 'both'` from VERIFY.sdk, or give find_token its own verify text -> red
+      { const rv = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'centralized' }, { findToken: sdkFindToken, fetch: indexes().fn });
+        const rf = await mcpCall('find_token', { chain: 'base', query: 'PEPE', sources: 'onchain' }, { findToken: sdkFindToken, fetch: indexes().fn });
+        check("mcp find_token: verify asks findToken for sources 'both', the same verify as GET /api/token/find, on answers and refusals",
+          /findToken\(\{[^}]*rpc: '<your RPC>', sources: 'both' \}/.test(rv?.structuredContent?.verify?.sdk ?? '')
+          && JSON.stringify(rv?.structuredContent?.verify) === JSON.stringify(spiedBody.verify)
+          && JSON.stringify(rf?.structuredContent?.verify) === JSON.stringify(spiedBody.verify)); }
 
       // get_abi answers the generation it serves and the live versions, and answers `version` (7039).
       const { handleAbi: abiH } = await load('worker/quoteApi.ts');
