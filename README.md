@@ -138,7 +138,7 @@ Provider keys are blank in this tree (`ALCHEMY_KEYS` and `DRPC_KEY` in
 ## Security
 
 To report a vulnerability, see [SECURITY.md](./SECURITY.md).
-This API is in scope of the public [bug bounty](https://blazephoenix.xyz/bounty).
+This API was in scope of the public [bug bounty](https://blazephoenix.xyz/bounty), which closed on 12 December 2026, 23:59 UTC.
 
 Related repositories:
 [SDK](https://github.com/blazephoenixxyz-crypto/SDK) ·
